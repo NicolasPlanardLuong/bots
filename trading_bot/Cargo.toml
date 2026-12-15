@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/revx-client", "crates/revx-mm-bot"]
+resolver = "3"
