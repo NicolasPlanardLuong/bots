@@ -1,0 +1,27 @@
+# Secrets, credentials & cryptographic keys (NEVER COMMIT)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p8
+*.pkcs8
+*.der
+*.pfx
+*.p12
+
+# Isolated live bot credential directories
+/bot*/
+
+# Rust & Cargo build outputs
+**/target/
+
+# Bulk market data & runtime telemetry logs (keep MANIFEST.json tracked)
+trading_bot/market_data/*.jsonl
+**/logs/
+*.log
+
+# OS & editor artifacts
+.DS_Store
+*.swp
+*~
