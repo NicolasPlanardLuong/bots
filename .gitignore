@@ -14,10 +14,10 @@
 /bot*/
 
 # Rust & Cargo build outputs
+target/
 **/target/
 
-# Bulk market data & runtime telemetry / state artifacts (keep MANIFEST.json tracked)
-trading_bot/market_data/*.jsonl
+# Runtime telemetry, logs & state artifacts
 trading_bot/data/
 **/logs/
 logs/

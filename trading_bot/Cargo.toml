@@ -1,3 +1,3 @@
 [workspace]
-members = ["crates/revx-client", "crates/revx-mm-bot"]
+members = ["crates/revx-client"]
 resolver = "3"
