@@ -8,10 +8,11 @@ use std::fmt;
 
 use crate::core::anchor::EmaAnchor;
 use crate::core::deadband::DeadbandWindow;
-use crate::core::grid::GridSlots;
+use crate::core::grid::{GridSlots, compute_skip_shift, select_desired_book};
+use crate::core::startup::{StartupInputs, StartupOptimizer};
 use crate::domain::{
-    ActiveSlotMask, BalanceSnapshot, ConfirmedFill, DesiredBook, DomainTypeError, MoneyError,
-    PairRules, Price, TsMs,
+    ActiveSlotMask, BalanceSnapshot, BookTick, ConfirmedFill, DesiredBook, DomainTypeError,
+    MoneyError, PairRules, Price, TsMs,
 };
 
 /// Typed strategy core errors (`REQ-STR-001..010`, `REQ-SIM-001`).
@@ -112,8 +113,90 @@ impl StrategyEngine {
 
     /// Executes the locked 6-step per-tick pipeline (`SPEC.md` §5.1) (`REQ-SIM-001`, `REQ-STR-001..010`).
     pub fn step(&mut self, input: TickStepInput<'_>) -> Result<TickStepOutput, EngineError> {
-        let _ = (self, input);
-        todo!("Phase 3: REQ-SIM-001, REQ-STR-001..010")
+        // Step 1: Validate top-of-book tick (`0 < B_t < A_t` and finite) (`REQ-STR-001`).
+        let (Some(bid), Some(ask)) = (input.raw_bid, input.raw_ask) else {
+            return Ok(self.noop_output());
+        };
+        let Ok(tick) = BookTick::try_new(input.raw_ts, bid, ask) else {
+            return Ok(self.noop_output());
+        };
+
+        let mid_px = tick.mid_f64();
+        let ln_spread = tick.ln_spread();
+
+        // Step 2: Update 60s sliding-window deadband delta_t (`REQ-STR-002`) and 24h EMA M_t (`REQ-STR-003`).
+        let delta_t = self.deadband.observe(tick.ts(), ln_spread);
+        let anchor_m = self.anchor.update(tick.ts(), mid_px, delta_t);
+
+        // Cold/warm startup initialization on first valid tick (`REQ-STR-005..007`).
+        if self.slots.is_none() {
+            let quote_0 = input.balances.total_quote()?;
+            let base_0 = input.balances.total_base()?;
+            let plan = StartupOptimizer::optimize(StartupInputs {
+                mid_p0: mid_px,
+                anchor_m0: anchor_m,
+                deadband_0_ln: delta_t,
+                quote_0,
+                base_0,
+            })?;
+            self.shift_ln = plan.shift_0;
+            self.slots = Some(plan.slots);
+        }
+
+        let Some(slots) = self.slots.as_mut() else {
+            return Err(EngineError::NonPositiveInitialEquity);
+        };
+
+        // Step 3: Apply confirmed full fills, flip slot sides, latch pending_rearm=true, and reorder side pools (`REQ-STR-009`).
+        if !input.confirmed_fills.is_empty() {
+            let eff_center_pre = anchor_m * self.shift_ln.exp();
+            slots.apply_fills_and_reorder(input.confirmed_fills, mid_px, eff_center_pre, delta_t);
+        }
+
+        // Step 4: Skipped-order grid shift excluding active_mask and pending_rearm slots (`REQ-STR-010`).
+        let skip_outcome = compute_skip_shift(
+            slots,
+            input.active_mask,
+            anchor_m,
+            self.shift_ln,
+            delta_t,
+            &tick,
+        );
+        self.shift_ln = skip_outcome.new_shift_ln;
+        let eff_center = anchor_m * self.shift_ln.exp();
+
+        // Step 5: Clear pending_rearm gates satisfying half-deadband + POST_ONLY BBO + non-losing fill gate (`REQ-STR-009`).
+        slots.update_rearm_gates(&tick, mid_px, delta_t, eff_center, &self.rules);
+
+        // Step 6: Emit capital-safe top-2 passive quotes per side (`REQ-STR-008`, `REQ-VEN-004`).
+        let desired_book = select_desired_book(
+            slots,
+            eff_center,
+            delta_t,
+            &tick,
+            input.balances,
+            &self.rules,
+        )?;
+
+        Ok(TickStepOutput {
+            tick_accepted: true,
+            anchor_m: Some(anchor_m),
+            deadband_ln: Some(delta_t),
+            shift_ln: self.shift_ln,
+            skip_shift_steps: skip_outcome.steps_applied,
+            desired_book,
+        })
+    }
+
+    fn noop_output(&self) -> TickStepOutput {
+        TickStepOutput {
+            tick_accepted: false,
+            anchor_m: self.anchor.current(),
+            deadband_ln: self.deadband.current(),
+            shift_ln: self.shift_ln,
+            skip_shift_steps: 0,
+            desired_book: DesiredBook::empty(),
+        }
     }
 
     /// Active pair precision and minimum order rules (`REQ-VEN-002`).
@@ -139,5 +222,77 @@ impl StrategyEngine {
     /// Current unbounded grid log-shift $\text{shift}_t$ (`REQ-STR-004`, `REQ-STR-010`).
     pub const fn shift_ln(&self) -> f64 {
         self.shift_ln
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::{BaseQty, QuoteAmount, TradingPair};
+
+    #[test]
+    fn strategy_engine_skips_degenerate_ticks_without_mutating_state() {
+        let pair = TradingPair::try_new("SOL", "USD").unwrap();
+        let rules = PairRules::try_new(
+            pair,
+            Price::parse_wire("0.01").unwrap(),
+            QuoteAmount::parse_wire("0.01").unwrap(),
+            BaseQty::parse_wire("0.001").unwrap(),
+            BaseQty::parse_wire("0.01").unwrap(),
+            QuoteAmount::parse_wire("1").unwrap(),
+        )
+        .unwrap();
+
+        let mut engine = StrategyEngine::new(rules, None).unwrap();
+        let mask = ActiveSlotMask::empty();
+        let balances = BalanceSnapshot {
+            free_quote: QuoteAmount::parse_wire("25000").unwrap(),
+            reserved_quote: QuoteAmount::ZERO,
+            free_base: BaseQty::parse_wire("250").unwrap(),
+            reserved_base: BaseQty::ZERO,
+        };
+
+        // Degenerate before startup: missing ask
+        let deg0 = engine
+            .step(TickStepInput {
+                raw_ts: TsMs::from_millis(1_000),
+                raw_bid: Some(Price::parse_wire("100").unwrap()),
+                raw_ask: None,
+                confirmed_fills: &[],
+                active_mask: &mask,
+                balances: &balances,
+            })
+            .unwrap();
+        assert!(!deg0.tick_accepted);
+        assert!(engine.slots().is_none());
+
+        // Valid tick initializes grid
+        let ok1 = engine
+            .step(TickStepInput {
+                raw_ts: TsMs::from_millis(2_000),
+                raw_bid: Some(Price::parse_wire("99.95").unwrap()),
+                raw_ask: Some(Price::parse_wire("100.05").unwrap()),
+                confirmed_fills: &[],
+                active_mask: &mask,
+                balances: &balances,
+            })
+            .unwrap();
+        assert!(ok1.tick_accepted);
+        assert!(engine.slots().unwrap().verify_bijection());
+
+        // Crossed book tick after init -> pure no-op preserving anchor/deadband/shift
+        let deg1 = engine
+            .step(TickStepInput {
+                raw_ts: TsMs::from_millis(3_000),
+                raw_bid: Some(Price::parse_wire("101").unwrap()),
+                raw_ask: Some(Price::parse_wire("100").unwrap()),
+                confirmed_fills: &[],
+                active_mask: &mask,
+                balances: &balances,
+            })
+            .unwrap();
+        assert!(!deg1.tick_accepted);
+        assert_eq!(deg1.anchor_m, ok1.anchor_m);
+        assert_eq!(deg1.deadband_ln, ok1.deadband_ln);
     }
 }

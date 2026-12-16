@@ -36,8 +36,37 @@ impl EmaAnchor {
     /// Updates $M_t$ from validated mid $P_t$ and deadband $\delta_t$, freezing while
     /// $\Delta t \le 0$ or $|\ln(P_t / M_{t-1})| \le \frac{1}{2}\delta_t$ (`REQ-STR-001`, `REQ-STR-003`).
     pub fn update(&mut self, ts: TsMs, mid_px: f64, deadband_ln: f64) -> f64 {
-        let _ = (self, ts, mid_px, deadband_ln);
-        todo!("Phase 3: REQ-STR-001, REQ-STR-003")
+        let Some(prev_max) = self.last_max_ts else {
+            self.last_max_ts = Some(ts);
+            let m0 = match self.value {
+                Some(seed) => seed,
+                None => {
+                    self.value = Some(mid_px);
+                    mid_px
+                }
+            };
+            return m0;
+        };
+
+        let m_prev = self.value.unwrap_or(mid_px);
+        let delta_ms = ts.signed_delta_ms(prev_max);
+        if delta_ms <= 0 {
+            self.value = Some(m_prev);
+            return m_prev;
+        }
+
+        self.last_max_ts = Some(ts);
+        let ln_dist = (mid_px / m_prev).ln().abs();
+        if ln_dist <= 0.5 * deadband_ln {
+            self.value = Some(m_prev);
+            return m_prev;
+        }
+
+        let dt_secs = (delta_ms as f64) / 1_000.0;
+        let alpha = 1.0 - (-dt_secs / (Self::HORIZON_SECS as f64)).exp();
+        let m_next = m_prev + alpha * (mid_px - m_prev);
+        self.value = Some(m_next);
+        m_next
     }
 
     /// Current anchor price $M_t$ (`None` before first tick when unseeded).
@@ -48,5 +77,35 @@ impl EmaAnchor {
     /// Maximum monotonic timestamp processed by the anchor.
     pub const fn last_max_ts(&self) -> Option<TsMs> {
         self.last_max_ts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ema_anchor_freezes_inside_half_deadband_and_decays_outside() {
+        assert!(EmaAnchor::new(Some(0.0)).is_err());
+        assert!(EmaAnchor::new(Some(-1.0)).is_err());
+        assert!(EmaAnchor::new(Some(f64::NAN)).is_err());
+
+        let mut anchor = EmaAnchor::new(None).unwrap();
+        let m0 = anchor.update(TsMs::from_millis(1_000), 100.0, 0.0040);
+        assert!((m0 - 100.0).abs() < 1e-12);
+
+        // Inside half deadband (|ln(100.15 / 100.0)| = 0.0014988 <= 0.0020): frozen
+        let m1 = anchor.update(TsMs::from_millis(61_000), 100.15, 0.0040);
+        assert!((m1 - 100.0).abs() < 1e-12);
+
+        // Non-monotonic timestamp: frozen even outside deadband
+        let m_dup = anchor.update(TsMs::from_millis(61_000), 120.0, 0.0040);
+        assert!((m_dup - 100.0).abs() < 1e-12);
+
+        // Outside half deadband after dt = 86,400 s (24h => alpha = 1 - e^-1):
+        let m2 = anchor.update(TsMs::from_millis(86_461_000), 110.0, 0.0040);
+        let expected_alpha = 1.0 - (-1.0f64).exp();
+        let expected_m2 = 100.0 + expected_alpha * 10.0;
+        assert!((m2 - expected_m2).abs() < 1e-10);
     }
 }

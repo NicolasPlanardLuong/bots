@@ -11,5 +11,8 @@ pub mod startup;
 pub use anchor::EmaAnchor;
 pub use deadband::DeadbandWindow;
 pub use engine::{EngineError, StrategyEngine, TickStepInput, TickStepOutput};
-pub use grid::{GridSlots, SkipShiftOutcome, compute_skip_shift, select_desired_book};
+pub use grid::{
+    GridSlots, SkipShiftOutcome, compute_skip_shift, deadband_half_gap_ln, raw_slot_price,
+    select_desired_book,
+};
 pub use startup::{StartupInputs, StartupOptimizer, StartupPlan};
