@@ -6,9 +6,14 @@ pub mod diff;
 pub mod pacing;
 pub mod shadow;
 
-pub use diff::{CidSource, DiffPlan, compute_reconcile_diff};
+pub use diff::{
+    CidSource, DiffPlan, ReconcileMarketContext, compute_reconcile_diff,
+    compute_reconcile_diff_with_context,
+};
 pub use pacing::FamilyPacer;
-pub use shadow::{ShadowBook, ShadowEventEffect, ShadowOrder, ShadowOrderState};
+pub use shadow::{
+    PartialFillCancelled, ShadowBook, ShadowEventEffect, ShadowOrder, ShadowOrderState,
+};
 
 use std::collections::VecDeque;
 
@@ -56,8 +61,8 @@ impl OrderReconciler {
     }
 
     /// Processes an inbound `VenueEvent`, updating shadow order lifecycles, `FamilyPacer` backoffs,
-    /// fatal halt flags, and returning any newly confirmed full fills (`REQ-EXEC-002..005`).
-    pub fn on_venue_event(&mut self, event: VenueEvent) -> Vec<ConfirmedFill> {
+    /// fatal halt flags, and returning full `ShadowEventEffect` (`REQ-EXEC-002..005`, `AUD-014`).
+    pub fn on_venue_event_effect(&mut self, event: VenueEvent) -> ShadowEventEffect {
         match &event {
             VenueEvent::RateLimited429 {
                 family,
@@ -66,6 +71,20 @@ impl OrderReconciler {
             } => {
                 self.pacer
                     .record_rate_limited(*family, *at, *retry_after_ms);
+            }
+            VenueEvent::MutationTransientFailure {
+                is_rate_limited,
+                retry_after_ms,
+                at,
+                ..
+            } => {
+                if *is_rate_limited {
+                    self.pacer.record_rate_limited(
+                        EndpointFamily::OrdersMutate,
+                        *at,
+                        *retry_after_ms,
+                    );
+                }
             }
             VenueEvent::ActiveOrdersReport {
                 total_account_active,
@@ -114,11 +133,16 @@ impl OrderReconciler {
             _ => {}
         }
 
-        let effect = self.shadow.apply_event(&event);
-        for cmd in effect.follow_up_commands {
+        let mut effect = self.shadow.apply_event(&event);
+        for cmd in effect.follow_up_commands.drain(..) {
             self.enqueue_unique_follow_up(cmd);
         }
-        effect.confirmed_fills
+        effect
+    }
+
+    /// Processes an inbound `VenueEvent` and returns newly confirmed full fills (`REQ-EXEC-002..005`).
+    pub fn on_venue_event(&mut self, event: VenueEvent) -> Vec<ConfirmedFill> {
+        self.on_venue_event_effect(event).confirmed_fills
     }
 
     /// Plans the next paced batch of outbound `VenueCommand`s to converge `ShadowBook` onto `desired`
@@ -127,6 +151,17 @@ impl OrderReconciler {
         &mut self,
         now: TsMs,
         desired: &DesiredBook,
+        cid_source: &mut dyn CidSource,
+    ) -> Vec<VenueCommand> {
+        self.plan_commands_with_context(now, desired, ReconcileMarketContext::default(), cid_source)
+    }
+
+    /// Plans the next paced batch of outbound `VenueCommand`s with explicit `ReconcileMarketContext` (`AUD-004`).
+    pub fn plan_commands_with_context(
+        &mut self,
+        now: TsMs,
+        desired: &DesiredBook,
+        market_ctx: ReconcileMarketContext,
         cid_source: &mut dyn CidSource,
     ) -> Vec<VenueCommand> {
         let mut dispatched = Vec::new();
@@ -140,7 +175,8 @@ impl OrderReconciler {
             return dispatched;
         }
 
-        // 1. Check if any slot in `PendingReconcile` or `PendingVisibility` (past 600 ms grace) needs polling.
+        // 1. Check if any slot in `PendingReconcile` (past `PENDING_RECONCILE_GRACE_MS`) or
+        //    `PendingVisibility` (past `VISIBILITY_GRACE_MS`) needs polling (`AUD-007`).
         let mut has_pending_reconcile = false;
         for k in 0..NB_BARS {
             let Ok(slot_idx) = SlotIdx::from_usize(k) else {
@@ -156,7 +192,7 @@ impl OrderReconciler {
                     ..
                 } => {
                     has_pending_reconcile = true;
-                    if !ShadowBook::is_within_visibility_grace(now, *since) {
+                    if !ShadowBook::is_within_reconcile_grace(now, *since) {
                         let cid = *client_order_id;
                         self.enqueue_unique_follow_up(VenueCommand::QueryActiveOrders);
                         self.enqueue_unique_follow_up(VenueCommand::QueryHistoricalOrders {
@@ -225,11 +261,12 @@ impl OrderReconciler {
         // 4. Compute pure reconcile diff (`CancelOrder` -> `ReplaceLimit` -> `PlaceLimit`) and
         //    dispatch paced mutation if `OrdersMutate` family is ready (`REQ-EXEC-001`, `REQ-EXEC-002`).
         if self.pacer.can_send(EndpointFamily::OrdersMutate, now) {
-            let diff = compute_reconcile_diff(
+            let diff = compute_reconcile_diff_with_context(
                 now,
                 &effective_desired,
                 &self.shadow,
                 self.account_active_orders,
+                market_ctx,
                 cid_source,
             );
             if let Some(first_mut) = diff.commands.into_iter().next() {

@@ -18,8 +18,8 @@ use serde_json::Value;
 use crate::config::POST_ONLY_INSTRUCTION;
 use crate::domain::{
     BalanceSnapshot, BarSide, BaseQty, BookTick, ClientCid, DomainTypeError, EndpointFamily,
-    FixedDecimal, MoneyError, ObservedOrderSnapshot, PairRules, Price, QuoteAmount, TradingPair,
-    TsMs, VenueCommand, VenueEvent, VenueOrderId,
+    FixedDecimal, MoneyError, MutationOp, ObservedOrderSnapshot, PairRules, Price, QuoteAmount,
+    TradingPair, TsMs, VenueCommand, VenueEvent, VenueOrderId,
 };
 
 /// Errors occurring during live startup pair-rule inspection or client initialization (`REQ-VEN-002`, `REQ-EXEC-005`).
@@ -615,9 +615,14 @@ impl VenuePort for RevxVenueAdapter {
                             reason: err.to_string(),
                             at: now,
                         },
-                        ErrorKind::RateLimited => VenueEvent::RateLimited429 {
-                            family: EndpointFamily::OrdersMutate,
+                        ErrorKind::RateLimited => VenueEvent::MutationTransientFailure {
+                            slot: Some(slot),
+                            op: MutationOp::Place,
+                            client_order_id: Some(client_order_id),
+                            venue_order_id: None,
+                            is_rate_limited: true,
                             retry_after_ms: err.retry_after().map(|d| d.as_millis() as u64),
+                            message: err.to_string(),
                             at: now,
                         },
                         ErrorKind::AmbiguousExecution => VenueEvent::AmbiguousMutation {
@@ -633,14 +638,22 @@ impl VenuePort for RevxVenueAdapter {
                             insufficient_funds: err.is_insufficient_funds(),
                             at: now,
                         },
-                        ErrorKind::InvalidRequest | ErrorKind::Transient => {
-                            VenueEvent::PlaceRejected {
-                                slot,
-                                client_order_id,
-                                insufficient_funds: false,
-                                at: now,
-                            }
-                        }
+                        ErrorKind::Transient => VenueEvent::MutationTransientFailure {
+                            slot: Some(slot),
+                            op: MutationOp::Place,
+                            client_order_id: Some(client_order_id),
+                            venue_order_id: None,
+                            is_rate_limited: false,
+                            retry_after_ms: None,
+                            message: err.to_string(),
+                            at: now,
+                        },
+                        ErrorKind::InvalidRequest => VenueEvent::PlaceRejected {
+                            slot,
+                            client_order_id,
+                            insufficient_funds: false,
+                            at: now,
+                        },
                     },
                 }
             }
@@ -690,9 +703,14 @@ impl VenuePort for RevxVenueAdapter {
                             reason: err.to_string(),
                             at: now,
                         },
-                        ErrorKind::RateLimited => VenueEvent::RateLimited429 {
-                            family: EndpointFamily::OrdersMutate,
+                        ErrorKind::RateLimited => VenueEvent::MutationTransientFailure {
+                            slot: Some(slot),
+                            op: MutationOp::Replace,
+                            client_order_id: Some(new_client_order_id),
+                            venue_order_id: Some(target_venue_order_id),
+                            is_rate_limited: true,
                             retry_after_ms: err.retry_after().map(|d| d.as_millis() as u64),
+                            message: err.to_string(),
                             at: now,
                         },
                         ErrorKind::AmbiguousExecution => VenueEvent::AmbiguousMutation {
@@ -719,8 +737,13 @@ impl VenuePort for RevxVenueAdapter {
                             }
                         }
                         ErrorKind::InvalidRequest | ErrorKind::Transient => {
-                            VenueEvent::TransientReadError {
-                                family: EndpointFamily::OrdersMutate,
+                            VenueEvent::MutationTransientFailure {
+                                slot: Some(slot),
+                                op: MutationOp::Replace,
+                                client_order_id: Some(new_client_order_id),
+                                venue_order_id: Some(target_venue_order_id),
+                                is_rate_limited: false,
+                                retry_after_ms: None,
                                 message: err.to_string(),
                                 at: now,
                             }
@@ -736,6 +759,7 @@ impl VenuePort for RevxVenueAdapter {
                 Ok(()) => VenueEvent::CancelAccepted {
                     slot,
                     venue_order_id,
+                    was_not_found_404: false,
                     at: now,
                 },
                 Err(err) => match err.classify() {
@@ -743,16 +767,22 @@ impl VenuePort for RevxVenueAdapter {
                         reason: err.to_string(),
                         at: now,
                     },
-                    ErrorKind::RateLimited => VenueEvent::RateLimited429 {
-                        family: EndpointFamily::OrdersMutate,
+                    ErrorKind::RateLimited => VenueEvent::MutationTransientFailure {
+                        slot,
+                        op: MutationOp::Cancel,
+                        client_order_id: None,
+                        venue_order_id: Some(venue_order_id),
+                        is_rate_limited: true,
                         retry_after_ms: err.retry_after().map(|d| d.as_millis() as u64),
+                        message: err.to_string(),
                         at: now,
                     },
                     ErrorKind::OrderRejected if err.is_not_found() => {
-                        // `HTTP 404` on `DELETE /1.0/orders/{id}` -> transition closed -> `Idle` (`REQ-EXEC-001`).
+                        // `HTTP 404` on `DELETE /1.0/orders/{id}` -> must verify potential fill before Idle (`AUD-002`).
                         VenueEvent::CancelAccepted {
                             slot,
                             venue_order_id,
+                            was_not_found_404: true,
                             at: now,
                         }
                     }
@@ -766,11 +796,17 @@ impl VenuePort for RevxVenueAdapter {
                     ErrorKind::OrderRejected => VenueEvent::CancelAccepted {
                         slot,
                         venue_order_id,
+                        was_not_found_404: true,
                         at: now,
                     },
                     ErrorKind::InvalidRequest | ErrorKind::Transient => {
-                        VenueEvent::TransientReadError {
-                            family: EndpointFamily::OrdersMutate,
+                        VenueEvent::MutationTransientFailure {
+                            slot,
+                            op: MutationOp::Cancel,
+                            client_order_id: None,
+                            venue_order_id: Some(venue_order_id),
+                            is_rate_limited: false,
+                            retry_after_ms: None,
                             message: err.to_string(),
                             at: now,
                         }
@@ -785,13 +821,23 @@ impl VenuePort for RevxVenueAdapter {
                         reason: err.to_string(),
                         at: now,
                     },
-                    ErrorKind::RateLimited => VenueEvent::RateLimited429 {
-                        family: EndpointFamily::OrdersMutate,
+                    ErrorKind::RateLimited => VenueEvent::MutationTransientFailure {
+                        slot: None,
+                        op: MutationOp::CancelAll,
+                        client_order_id: None,
+                        venue_order_id: None,
+                        is_rate_limited: true,
                         retry_after_ms: err.retry_after().map(|d| d.as_millis() as u64),
+                        message: err.to_string(),
                         at: now,
                     },
-                    _ => VenueEvent::TransientReadError {
-                        family: EndpointFamily::OrdersMutate,
+                    _ => VenueEvent::MutationTransientFailure {
+                        slot: None,
+                        op: MutationOp::CancelAll,
+                        client_order_id: None,
+                        venue_order_id: None,
+                        is_rate_limited: false,
+                        retry_after_ms: None,
                         message: err.to_string(),
                         at: now,
                     },

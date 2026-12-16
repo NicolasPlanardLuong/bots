@@ -500,6 +500,19 @@ impl VenueCommand {
     }
 }
 
+/// Mutating order command category for deterministic transient/429 recovery (`AUD-005`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MutationOp {
+    /// `POST /1.0/orders`
+    Place,
+    /// `PUT /1.0/orders/{id}`
+    Replace,
+    /// `DELETE /1.0/orders/{id}`
+    Cancel,
+    /// `DELETE /1.0/orders`
+    CancelAll,
+}
+
 /// Pure inbound venue outcome consumed by the Sans-I/O `OrderReconciler` (`REQ-VEN-006..007`, `REQ-EXEC-001..005`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VenueEvent {
@@ -518,10 +531,11 @@ pub enum VenueEvent {
         new_venue_order_id: VenueOrderId,
         at: TsMs,
     },
-    /// `DELETE /1.0/orders/{id}` succeeded (or returned `404` already closed) (`REQ-EXEC-001`, `REQ-EXEC-003`).
+    /// `DELETE /1.0/orders/{id}` succeeded (`was_not_found_404 = false`) or returned `404`/rejected (`was_not_found_404 = true`) (`REQ-EXEC-001`, `REQ-EXEC-003`, `AUD-002`).
     CancelAccepted {
         slot: Option<SlotIdx>,
         venue_order_id: VenueOrderId,
+        was_not_found_404: bool,
         at: TsMs,
     },
     /// `DELETE /1.0/orders` emergency kill-switch completed (`REQ-EXEC-005`).
@@ -579,6 +593,17 @@ pub enum VenueEvent {
         family: EndpointFamily,
         client_order_id: Option<ClientCid>,
         venue_order_id: Option<VenueOrderId>,
+        at: TsMs,
+    },
+    /// Non-fatal `HTTP 429` or transient (`408`/`500`/`505+`) failure on an `OrdersMutate` call (`AUD-005`).
+    MutationTransientFailure {
+        slot: Option<SlotIdx>,
+        op: MutationOp,
+        client_order_id: Option<ClientCid>,
+        venue_order_id: Option<VenueOrderId>,
+        is_rate_limited: bool,
+        retry_after_ms: Option<u64>,
+        message: String,
         at: TsMs,
     },
     /// Non-fatal transient failure on an idempotent `GET` read.

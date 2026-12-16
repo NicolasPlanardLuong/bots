@@ -2,13 +2,16 @@
 //!
 //! Traceability:
 //! - `REQ-CFG-001`, `REQ-VEN-005`: Hard ceiling `<= 2` per side (`<= 4` total) and `< 296` account open orders.
-//! - `REQ-VEN-001`, `REQ-EXEC-001`: Cancel-first ordering, idempotent keep, `PUT` replace, `POST` place, fresh UUID v4 `ClientCid`.
-//! - `REQ-EXEC-003`, `REQ-EXEC-005`: Suppresses duplicate mutations on `CancelingForRepost` and `PendingReconcile` slots.
+//! - `REQ-VEN-001`, `REQ-EXEC-001`: Cancel-first ordering, idempotent keep, `PUT` price hysteresis (`>= 2` ticks & `>= 1.0 bps`) + `2_000 ms` dwell, `POST` place, fresh UUID v4 `ClientCid`.
+//! - `REQ-EXEC-002`, `REQ-EXEC-003`, `REQ-EXEC-005`: Re-emits `CancelOrder` on `NeedsCancelForRepost`, suppresses duplicate mutations on `Canceling`/`CancelingForRepost`/`PendingReconcile`.
 
-use crate::config::{ACTIVE_ORDERS_PER_SIDE, MAX_STRATEGY_ACTIVE_ORDERS, MAX_TOTAL_ACTIVE_ORDERS};
+use crate::config::{
+    ACTIVE_ORDERS_PER_SIDE, MAX_STRATEGY_ACTIVE_ORDERS, MAX_TOTAL_ACTIVE_ORDERS,
+    MIN_QUOTE_DWELL_MS, MIN_REPLACE_PRICE_DIFF_BPS, MIN_REPLACE_PRICE_DIFF_TICKS,
+};
 use crate::domain::{
-    BarSide, BaseQty, ClientCid, DesiredBook, FixedDecimal, NB_BARS, QuoteIntent, SlotIdx, TsMs,
-    VenueCommand,
+    BarSide, BaseQty, ClientCid, DesiredBook, FixedDecimal, NB_BARS, Price, QuoteIntent, SlotIdx,
+    TsMs, VenueCommand,
 };
 use crate::reconciler::shadow::{ShadowBook, ShadowOrderState};
 
@@ -57,12 +60,76 @@ impl DiffPlan {
     pub const ACCOUNT_CAP: usize = MAX_TOTAL_ACTIVE_ORDERS;
 }
 
+/// Optional market BBO and tick precision context enabling price-tick hysteresis and BBO-cross bypass (`AUD-004`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReconcileMarketContext {
+    /// Venue `price_step` for `MIN_REPLACE_PRICE_DIFF_TICKS` hysteresis.
+    pub price_step: Option<Price>,
+    /// Current best bid for `Sell` BBO-cross safety bypass.
+    pub best_bid: Option<Price>,
+    /// Current best ask for `Buy` BBO-cross safety bypass.
+    pub best_ask: Option<Price>,
+}
+
+/// Returns `true` iff `new_price` differs from `old_price` by at least BOTH `MIN_REPLACE_PRICE_DIFF_TICKS * price_step`
+/// (when `price_step` is known) AND `MIN_REPLACE_PRICE_DIFF_BPS` (`1.0 bp`) (`REQ-EXEC-001`, `AUD-004`).
+pub fn is_significant_price_change(
+    old_price: Price,
+    new_price: Price,
+    price_step: Option<Price>,
+) -> bool {
+    if old_price == new_price {
+        return false;
+    }
+    let old_dec = old_price.as_decimal();
+    let new_dec = new_price.as_decimal();
+    let diff_dec = if new_dec >= old_dec {
+        new_dec.checked_sub(old_dec)
+    } else {
+        old_dec.checked_sub(new_dec)
+    };
+    let Ok(diff) = diff_dec else {
+        return false;
+    };
+    if let Some(step) = price_step {
+        let ticks_factor = FixedDecimal::from_raw(u128::from(MIN_REPLACE_PRICE_DIFF_TICKS), 0)
+            .unwrap_or(FixedDecimal::ZERO);
+        if let Ok(min_tick_diff) = step.as_decimal().checked_mul(ticks_factor)
+            && diff < min_tick_diff
+        {
+            return false;
+        }
+    }
+    let old_f = old_dec.to_f64();
+    let diff_f = diff.to_f64();
+    old_f > 0.0 && ((diff_f / old_f) * 10_000.0) >= MIN_REPLACE_PRICE_DIFF_BPS
+}
+
 /// Computes the pure non-blocking `DiffPlan` reconciling `desired` against `shadow` (`REQ-VEN-001`, `REQ-VEN-005`, `REQ-EXEC-001`).
 pub fn compute_reconcile_diff(
-    _now: TsMs,
+    now: TsMs,
     desired: &DesiredBook,
     shadow: &ShadowBook,
     account_active_orders: usize,
+    cid_source: &mut dyn CidSource,
+) -> DiffPlan {
+    compute_reconcile_diff_with_context(
+        now,
+        desired,
+        shadow,
+        account_active_orders,
+        ReconcileMarketContext::default(),
+        cid_source,
+    )
+}
+
+/// Computes the pure non-blocking `DiffPlan` with explicit `price_step` and BBO hysteresis context (`AUD-004`).
+pub fn compute_reconcile_diff_with_context(
+    now: TsMs,
+    desired: &DesiredBook,
+    shadow: &ShadowBook,
+    account_active_orders: usize,
+    market_ctx: ReconcileMarketContext,
     cid_source: &mut dyn CidSource,
 ) -> DiffPlan {
     // Build fast O(1) lookup table of desired intents by slot index.
@@ -109,6 +176,13 @@ pub fn compute_reconcile_diff(
             | ShadowOrderState::PendingReconcile { .. } => {
                 // Already in flight; never emit duplicate cancel/replace/place (`REQ-EXEC-003`, `REQ-EXEC-005`).
             }
+            ShadowOrderState::NeedsCancelForRepost { venue_order_id, .. } => {
+                // Retry cancel after 429/Transient recovery (`AUD-005`).
+                cancel_cmds.push(VenueCommand::CancelOrder {
+                    slot: Some(slot_idx),
+                    venue_order_id: venue_order_id.clone(),
+                });
+            }
             ShadowOrderState::PendingVisibility { venue_order_id, .. } => {
                 match target {
                     None => {
@@ -124,7 +198,7 @@ pub fn compute_reconcile_diff(
                         });
                     }
                     Some(_) => {
-                        // Keep while in `600 ms` `PendingVisibility` (wait until `RestingActive` before `PUT`).
+                        // Keep while in `1_500 ms` `PendingVisibility` (wait until `RestingActive` before `PUT`).
                     }
                 }
             }
@@ -142,11 +216,28 @@ pub fn compute_reconcile_diff(
                     });
                 }
                 Some(intent) => {
-                    let size_unchanged_or_sub_1pct = intent.base_size == order.base_size
-                        || (intent.price == order.price
-                            && is_sub_1pct_size_change(order.base_size, intent.base_size));
-                    if intent.price == order.price && size_unchanged_or_sub_1pct {
-                        // Idempotent Keep (`0` REST calls; suppresses PUT churn on < 1% size noise) (`REQ-EXEC-001`).
+                    let touches_or_crosses_bbo = match order.side {
+                        BarSide::Buy => market_ctx.best_ask.is_some_and(|ask| order.price >= ask),
+                        BarSide::Sell => market_ctx.best_bid.is_some_and(|bid| order.price <= bid),
+                    };
+                    let dwell_satisfied =
+                        now.signed_delta_ms(order.mutated_at) >= (MIN_QUOTE_DWELL_MS as i128);
+                    let price_changed_sig = is_significant_price_change(
+                        order.price,
+                        intent.price,
+                        market_ctx.price_step,
+                    );
+                    let size_changed_sig =
+                        !is_sub_1pct_size_change(order.base_size, intent.base_size);
+
+                    let should_mutate = if touches_or_crosses_bbo {
+                        intent.price != order.price || intent.base_size != order.base_size
+                    } else {
+                        dwell_satisfied && (price_changed_sig || size_changed_sig)
+                    };
+
+                    if !should_mutate {
+                        // Idempotent Keep (`0` REST calls; dwell + price/size hysteresis suppresses PUT churn, `AUD-004`).
                     } else if order.filled_base.is_zero() {
                         // In-place `PUT /1.0/orders/{id}` with fresh UUID v4 `ClientCid` (`REQ-EXEC-001`, `REQ-EXEC-003`).
                         replace_cmds.push(VenueCommand::ReplaceLimit {
@@ -438,6 +529,149 @@ mod tests {
         assert!(matches!(
             plan.commands[0],
             VenueCommand::PlaceLimit { slot, .. } if slot == buy_slot_2
+        ));
+    }
+
+    #[test]
+    fn aud_004_1cent_oscillation_emits_zero_puts_and_dwell_blocks_early_replace_except_bbo_cross() {
+        let mut shadow = ShadowBook::new();
+        let mut cids = SeqCid(90);
+        let slot = SlotIdx::from_usize(198).unwrap();
+        let cid = cids.next_cid();
+        let vid = VenueOrderId::new("v-churn-test").unwrap();
+        let px_init = Price::parse_wire("1220.00").unwrap();
+        let qty = BaseQty::parse_wire("0.01000000").unwrap();
+        let step = Price::parse_wire("0.01").unwrap();
+
+        shadow.record_outbound(
+            &VenueCommand::PlaceLimit {
+                slot,
+                client_order_id: cid,
+                side: BarSide::Buy,
+                price: px_init,
+                base_size: qty,
+            },
+            TsMs::from_millis(1_000),
+        );
+        shadow.apply_event(&VenueEvent::OrderFound {
+            slot: Some(slot),
+            snapshot: ObservedOrderSnapshot {
+                venue_order_id: vid,
+                client_order_id: Some(cid),
+                side: BarSide::Buy,
+                price: px_init,
+                original_base_size: qty,
+                filled_base_size: BaseQty::ZERO,
+                is_active: true,
+            },
+            at: TsMs::from_millis(1_100),
+        });
+
+        let market_ctx = ReconcileMarketContext {
+            price_step: Some(step),
+            best_bid: Some(Price::parse_wire("1240.00").unwrap()),
+            best_ask: Some(Price::parse_wire("1241.00").unwrap()),
+        };
+
+        // 1. 100 ticks of +/- 0.01 (1 tick < 2 ticks & ~0.08 bps < 1.0 bps) -> MUST emit ZERO ReplaceLimit!
+        for i in 0..100u64 {
+            let p_str = if i % 2 == 0 { "1220.01" } else { "1219.99" };
+            let desired = DesiredBook {
+                buys: [
+                    Some(QuoteIntent {
+                        slot,
+                        bar_num: BarNum::new(2).unwrap(),
+                        side: BarSide::Buy,
+                        price: Price::parse_wire(p_str).unwrap(),
+                        base_size: qty,
+                    }),
+                    None,
+                ],
+                sells: [None, None],
+            };
+            let plan = compute_reconcile_diff_with_context(
+                TsMs::from_millis(5_000 + i * 250),
+                &desired,
+                &shadow,
+                1,
+                market_ctx,
+                &mut cids,
+            );
+            assert!(
+                plan.commands.is_empty(),
+                "expected 0 PUTs on 1-cent noise at tick {i}, got {:?}",
+                plan.commands
+            );
+        }
+
+        // 2. Large price move (1220.00 -> 1225.00) BEFORE dwell (1_999 ms after 1_000) -> 0 PUTs
+        let desired_big = DesiredBook {
+            buys: [
+                Some(QuoteIntent {
+                    slot,
+                    bar_num: BarNum::new(2).unwrap(),
+                    side: BarSide::Buy,
+                    price: Price::parse_wire("1225.00").unwrap(),
+                    base_size: qty,
+                }),
+                None,
+            ],
+            sells: [None, None],
+        };
+        let early_plan = compute_reconcile_diff_with_context(
+            TsMs::from_millis(2_999),
+            &desired_big,
+            &shadow,
+            1,
+            market_ctx,
+            &mut cids,
+        );
+        assert!(early_plan.commands.is_empty());
+
+        // 3. After dwell (>= 3_000 ms), significant move (>= 2 ticks AND >= 1.0 bps) emits ReplaceLimit
+        let late_plan = compute_reconcile_diff_with_context(
+            TsMs::from_millis(3_000),
+            &desired_big,
+            &shadow,
+            1,
+            market_ctx,
+            &mut cids,
+        );
+        assert!(matches!(
+            late_plan.commands.as_slice(),
+            [VenueCommand::ReplaceLimit { .. }]
+        ));
+
+        // 4. BBO cross risk bypasses dwell immediately (resting 1220.00 >= ask 1220.00)
+        let cross_ctx = ReconcileMarketContext {
+            price_step: Some(step),
+            best_bid: Some(Price::parse_wire("1219.50").unwrap()),
+            best_ask: Some(Price::parse_wire("1220.00").unwrap()),
+        };
+        let desired_safe = DesiredBook {
+            buys: [
+                Some(QuoteIntent {
+                    slot,
+                    bar_num: BarNum::new(2).unwrap(),
+                    side: BarSide::Buy,
+                    price: Price::parse_wire("1219.00").unwrap(),
+                    base_size: qty,
+                }),
+                None,
+            ],
+            sells: [None, None],
+        };
+        let urgent_plan = compute_reconcile_diff_with_context(
+            TsMs::from_millis(1_500),
+            &desired_safe,
+            &shadow,
+            1,
+            cross_ctx,
+            &mut cids,
+        );
+        assert!(matches!(
+            urgent_plan.commands.as_slice(),
+            [VenueCommand::ReplaceLimit { .. }]
         ));
     }
 }

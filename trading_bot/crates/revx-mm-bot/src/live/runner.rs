@@ -198,6 +198,26 @@ impl<P: VenuePort, C: CidSource> LiveRunner<P, C> {
                     "HTTP 429 rate limited; advancing non-blocking family pacer"
                 );
             }
+            VenueEvent::MutationTransientFailure {
+                slot,
+                op,
+                venue_order_id,
+                is_rate_limited,
+                retry_after_ms,
+                message,
+                ..
+            } => {
+                warn!(
+                    pair = %self.config.pair,
+                    ?slot,
+                    ?op,
+                    ?venue_order_id,
+                    is_rate_limited = *is_rate_limited,
+                    ?retry_after_ms,
+                    error = %message,
+                    "OrdersMutate transient/429 failure; recovering shadow state"
+                );
+            }
             VenueEvent::AmbiguousMutation {
                 slot,
                 family,
@@ -533,9 +553,17 @@ impl<P: VenuePort, C: CidSource> LiveRunner<P, C> {
         }
 
         // 3. Plan and execute non-blocking paced reconciliation commands (`REQ-EXEC-001..005`).
-        let cmds = self
-            .reconciler
-            .plan_commands(now, &self.last_desired, &mut self.cid_source);
+        let market_ctx = crate::reconciler::ReconcileMarketContext {
+            price_step: self.engine.as_ref().map(|e| e.rules().price_step),
+            best_bid: self.last_book_tick.as_ref().map(|t| t.best_bid()),
+            best_ask: self.last_book_tick.as_ref().map(|t| t.best_ask()),
+        };
+        let cmds = self.reconciler.plan_commands_with_context(
+            now,
+            &self.last_desired,
+            market_ctx,
+            &mut self.cid_source,
+        );
 
         for cmd in cmds {
             if let VenueCommand::CancelOrder {

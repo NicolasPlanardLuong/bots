@@ -13,6 +13,7 @@ pub use money::{
 };
 pub use types::{
     ACTIVE_ORDERS_PER_SIDE, ActiveSlotMask, BarNum, BarSide, BookTick, ClientCid, ConfirmedFill,
-    DesiredBook, DomainTypeError, EndpointFamily, GridSlot, NB_BARS, ObservedOrderSnapshot,
-    QuoteIntent, SlotIdx, TRIANGULAR_DENOM, TsMs, VenueCommand, VenueEvent, VenueOrderId,
+    DesiredBook, DomainTypeError, EndpointFamily, GridSlot, MutationOp, NB_BARS,
+    ObservedOrderSnapshot, QuoteIntent, SlotIdx, TRIANGULAR_DENOM, TsMs, VenueCommand, VenueEvent,
+    VenueOrderId,
 };
