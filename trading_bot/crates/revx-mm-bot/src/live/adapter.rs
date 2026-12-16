@@ -345,19 +345,36 @@ impl RevxVenueAdapter {
         )?;
         let original_base_size = BaseQty::new(orig_dec);
 
-        let state_str = obj
+        let Some(state_str) = obj
             .get("state")
             .or_else(|| obj.get("status"))
             .and_then(Value::as_str)
-            .unwrap_or("active");
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            tracing::warn!(
+                order_id = raw_id,
+                "order JSON payload missing required `state`/`status` field; refusing silent active fallback"
+            );
+            return None;
+        };
 
-        let is_terminal_filled =
-            state_str.eq_ignore_ascii_case("filled") || state_str.eq_ignore_ascii_case("completed");
-
-        let is_active = matches!(
-            state_str.to_ascii_lowercase().as_str(),
-            "new" | "open" | "active" | "pending" | "pending_new" | "partially_filled" | "resting"
-        );
+        let state_lower = state_str.to_ascii_lowercase();
+        let is_terminal_filled = matches!(state_lower.as_str(), "filled" | "completed");
+        let is_active = match state_lower.as_str() {
+            "new" | "open" | "active" | "pending" | "pending_new" | "partially_filled"
+            | "resting" => true,
+            "filled" | "completed" | "cancelled" | "canceled" | "rejected" | "expired"
+            | "inactive" | "closed" | "done" | "replaced" => false,
+            other => {
+                tracing::warn!(
+                    order_id = raw_id,
+                    state = other,
+                    "unrecognized venue order `state`/`status`; triggering explicit reconciliation"
+                );
+                return None;
+            }
+        };
 
         let filled_dec = json_value_to_decimal(
             obj.get("filled_size")
@@ -585,7 +602,18 @@ impl VenuePort for RevxVenueAdapter {
                     base_size,
                 ) {
                     Ok(r) => r,
-                    Err(_) => {
+                    Err(err) => {
+                        tracing::warn!(
+                            pair = %self.pair,
+                            slot = slot.get(),
+                            client_order_id = %client_order_id.to_hyphenated_string(),
+                            ?side,
+                            price = %price,
+                            base_size = %base_size,
+                            insufficient_funds = false,
+                            reason = %err,
+                            "POST place_order rejected locally"
+                        );
                         return VenueEvent::PlaceRejected {
                             slot,
                             client_order_id,
@@ -625,35 +653,67 @@ impl VenuePort for RevxVenueAdapter {
                             message: err.to_string(),
                             at: now,
                         },
-                        ErrorKind::AmbiguousExecution => VenueEvent::AmbiguousMutation {
-                            slot: Some(slot),
-                            family: EndpointFamily::OrdersMutate,
-                            client_order_id: Some(client_order_id),
-                            venue_order_id: None,
-                            at: now,
-                        },
-                        ErrorKind::OrderRejected => VenueEvent::PlaceRejected {
-                            slot,
-                            client_order_id,
-                            insufficient_funds: err.is_insufficient_funds(),
-                            at: now,
-                        },
-                        ErrorKind::Transient => VenueEvent::MutationTransientFailure {
-                            slot: Some(slot),
-                            op: MutationOp::Place,
-                            client_order_id: Some(client_order_id),
-                            venue_order_id: None,
-                            is_rate_limited: false,
-                            retry_after_ms: None,
-                            message: err.to_string(),
-                            at: now,
-                        },
-                        ErrorKind::InvalidRequest => VenueEvent::PlaceRejected {
-                            slot,
-                            client_order_id,
-                            insufficient_funds: false,
-                            at: now,
-                        },
+                        ErrorKind::AmbiguousExecution | ErrorKind::Transient => {
+                            tracing::warn!(
+                                pair = %self.pair,
+                                slot = slot.get(),
+                                client_order_id = %client_order_id.to_hyphenated_string(),
+                                ?side,
+                                price = %price,
+                                base_size = %base_size,
+                                status = ?err.status_code(),
+                                reason = %err,
+                                "POST place_order uncertain outcome (timeout/408/5xx); entering PendingReconcile"
+                            );
+                            VenueEvent::AmbiguousMutation {
+                                slot: Some(slot),
+                                family: EndpointFamily::OrdersMutate,
+                                client_order_id: Some(client_order_id),
+                                venue_order_id: None,
+                                at: now,
+                            }
+                        }
+                        ErrorKind::OrderRejected => {
+                            let insufficient_funds = err.is_insufficient_funds();
+                            tracing::warn!(
+                                pair = %self.pair,
+                                slot = slot.get(),
+                                client_order_id = %client_order_id.to_hyphenated_string(),
+                                ?side,
+                                price = %price,
+                                base_size = %base_size,
+                                status = ?err.status_code(),
+                                insufficient_funds,
+                                reason = %err,
+                                "POST place_order rejected by venue"
+                            );
+                            VenueEvent::PlaceRejected {
+                                slot,
+                                client_order_id,
+                                insufficient_funds,
+                                at: now,
+                            }
+                        }
+                        ErrorKind::InvalidRequest => {
+                            tracing::warn!(
+                                pair = %self.pair,
+                                slot = slot.get(),
+                                client_order_id = %client_order_id.to_hyphenated_string(),
+                                ?side,
+                                price = %price,
+                                base_size = %base_size,
+                                status = ?err.status_code(),
+                                insufficient_funds = false,
+                                reason = %err,
+                                "POST place_order invalid request"
+                            );
+                            VenueEvent::PlaceRejected {
+                                slot,
+                                client_order_id,
+                                insufficient_funds: false,
+                                at: now,
+                            }
+                        }
                     },
                 }
             }
@@ -728,6 +788,15 @@ impl VenuePort for RevxVenueAdapter {
                                     at: now,
                                 }
                             } else {
+                                tracing::warn!(
+                                    pair = %self.pair,
+                                    slot = slot.get(),
+                                    venue_order_id = target_venue_order_id.as_str(),
+                                    status = ?err.status_code(),
+                                    insufficient_funds = err.is_insufficient_funds(),
+                                    reason = %err,
+                                    "PUT replace_order rejected"
+                                );
                                 VenueEvent::ReplaceRejected422 {
                                     slot,
                                     venue_order_id: target_venue_order_id,
@@ -854,11 +923,21 @@ impl VenuePort for RevxVenueAdapter {
                         snapshot,
                         at: now,
                     },
-                    None => VenueEvent::TransientReadError {
-                        family: EndpointFamily::OrdersRead,
-                        message: String::from("unparseable `/1.0/orders/{id}` payload"),
-                        at: now,
-                    },
+                    None => {
+                        tracing::warn!(
+                            pair = %self.pair,
+                            slot = slot.get(),
+                            venue_order_id = venue_order_id.as_str(),
+                            "unparseable `/1.0/orders/{{id}}` payload; returning TransientReadError for reconciliation"
+                        );
+                        VenueEvent::TransientReadError {
+                            family: EndpointFamily::OrdersRead,
+                            message: String::from(
+                                "unparseable `/1.0/orders/{id}` payload (missing/unknown state)",
+                            ),
+                            at: now,
+                        }
+                    }
                 },
                 Err(err) => {
                     if err.is_not_found() {
@@ -897,7 +976,20 @@ impl VenuePort for RevxVenueAdapter {
                                         s.eq_ignore_ascii_case(&target_sym)
                                             || s.eq_ignore_ascii_case(&target_slash)
                                     });
-                                if sym_ok && let Some(snap) = Self::parse_order_snapshot(item) {
+                                if sym_ok {
+                                    let Some(snap) = Self::parse_order_snapshot(item) else {
+                                        tracing::warn!(
+                                            pair = %self.pair,
+                                            "unparseable order entry in `/1.0/orders/active`; returning TransientReadError"
+                                        );
+                                        return VenueEvent::TransientReadError {
+                                            family: EndpointFamily::OrdersRead,
+                                            message: String::from(
+                                                "unparseable order entry in `/1.0/orders/active`",
+                                            ),
+                                            at: now,
+                                        };
+                                    };
                                     orders.push(snap);
                                 }
                             }
@@ -926,16 +1018,40 @@ impl VenuePort for RevxVenueAdapter {
                     .await
                 {
                     Ok(resp) => {
-                        let found = resp.data.as_array().and_then(|items| {
-                            items.iter().find_map(|item| {
-                                let snap = Self::parse_order_snapshot(item)?;
-                                if snap.client_order_id == Some(client_order_id) {
-                                    Some(snap)
-                                } else {
-                                    None
+                        let mut found = None;
+                        if let Some(items) = resp.data.as_array() {
+                            for item in items {
+                                let matches_cid = item
+                                    .get("client_order_id")
+                                    .and_then(Value::as_str)
+                                    .and_then(|s| ClientCid::parse_hyphenated(s).ok())
+                                    == Some(client_order_id);
+                                match Self::parse_order_snapshot(item) {
+                                    Some(snap) => {
+                                        if snap.client_order_id == Some(client_order_id) {
+                                            found = Some(snap);
+                                            break;
+                                        }
+                                    }
+                                    None if matches_cid => {
+                                        tracing::warn!(
+                                            pair = %self.pair,
+                                            slot = slot.get(),
+                                            client_order_id = %client_order_id.to_hyphenated_string(),
+                                            "unparseable matching order in `/1.0/orders/historical`; returning TransientReadError"
+                                        );
+                                        return VenueEvent::TransientReadError {
+                                            family: EndpointFamily::OrdersRead,
+                                            message: String::from(
+                                                "unparseable matching order entry in `/1.0/orders/historical`",
+                                            ),
+                                            at: now,
+                                        };
+                                    }
+                                    None => {}
                                 }
-                            })
-                        });
+                            }
+                        }
                         VenueEvent::HistoricalLookupReport {
                             slot,
                             client_order_id,
@@ -1222,5 +1338,147 @@ mod tests {
             .execute_command(TsMs::from_millis(2_200), VenueCommand::QueryActiveOrders)
             .await;
         assert!(matches!(fatal, VenueEvent::FatalError { .. }));
+    }
+
+    #[tokio::test]
+    async fn wiremock_post_500_408_ambiguous_delete_404_429_and_strict_order_state_parsing() {
+        let server = MockServer::start().await;
+        let (mut adapter, _pair) = make_adapter(&server);
+
+        let slot = SlotIdx::from_usize(98).unwrap();
+        let cid = ClientCid::stamp_random_v4([0x44; 16]);
+        let px = Price::parse_wire("140.00").unwrap();
+        let qty = BaseQty::parse_wire("0.20").unwrap();
+
+        // 1. POST /1.0/orders returning HTTP 500 or HTTP 408 MUST map to AmbiguousMutation (`AUD-012`):
+        for status in [500u16, 408u16] {
+            server.reset().await;
+            Mock::given(method("POST"))
+                .and(path("/api/1.0/orders"))
+                .respond_with(ResponseTemplate::new(status).set_body_string("server error"))
+                .mount(&server)
+                .await;
+            let evt = adapter
+                .execute_command(
+                    TsMs::from_millis(3_000),
+                    VenueCommand::PlaceLimit {
+                        slot,
+                        client_order_id: cid,
+                        side: BarSide::Buy,
+                        price: px,
+                        base_size: qty,
+                    },
+                )
+                .await;
+            assert_eq!(
+                evt,
+                VenueEvent::AmbiguousMutation {
+                    slot: Some(slot),
+                    family: EndpointFamily::OrdersMutate,
+                    client_order_id: Some(cid),
+                    venue_order_id: None,
+                    at: TsMs::from_millis(3_000),
+                }
+            );
+        }
+
+        // 2. DELETE /1.0/orders/{id} returning 404 -> CancelAccepted { was_not_found_404: true },
+        //    and returning 429 -> MutationTransientFailure { is_rate_limited: true, retry_after_ms }:
+        server.reset().await;
+        Mock::given(method("DELETE"))
+            .and(path("/api/1.0/orders/v-404"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("not found"))
+            .mount(&server)
+            .await;
+        let del404 = adapter
+            .execute_command(
+                TsMs::from_millis(3_100),
+                VenueCommand::CancelOrder {
+                    slot: Some(slot),
+                    venue_order_id: VenueOrderId::new("v-404").unwrap(),
+                },
+            )
+            .await;
+        assert_eq!(
+            del404,
+            VenueEvent::CancelAccepted {
+                slot: Some(slot),
+                venue_order_id: VenueOrderId::new("v-404").unwrap(),
+                was_not_found_404: true,
+                at: TsMs::from_millis(3_100),
+            }
+        );
+
+        Mock::given(method("DELETE"))
+            .and(path("/api/1.0/orders/v-429"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("Retry-After", "180")
+                    .set_body_string("rate limited"),
+            )
+            .mount(&server)
+            .await;
+        let del429 = adapter
+            .execute_command(
+                TsMs::from_millis(3_200),
+                VenueCommand::CancelOrder {
+                    slot: Some(slot),
+                    venue_order_id: VenueOrderId::new("v-429").unwrap(),
+                },
+            )
+            .await;
+        assert!(matches!(
+            del429,
+            VenueEvent::MutationTransientFailure {
+                slot: Some(s),
+                op: MutationOp::Cancel,
+                is_rate_limited: true,
+                retry_after_ms: Some(180),
+                ..
+            } if s == slot
+        ));
+
+        // 3. Missing or unrecognized `state`/`status` MUST NOT default to `is_active = true` (`AUD-014`):
+        let missing_state = json!({
+            "venue_order_id": "v-missing",
+            "side": "buy",
+            "price": "140.00",
+            "base_size": "0.20"
+        });
+        assert!(RevxVenueAdapter::parse_order_snapshot(&missing_state).is_none());
+
+        let unknown_state = json!({
+            "venue_order_id": "v-unknown",
+            "side": "buy",
+            "price": "140.00",
+            "base_size": "0.20",
+            "state": "mystery_state"
+        });
+        assert!(RevxVenueAdapter::parse_order_snapshot(&unknown_state).is_none());
+
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/api/1.0/orders/v-missing"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": missing_state
+            })))
+            .mount(&server)
+            .await;
+        let query_missing = adapter
+            .execute_command(
+                TsMs::from_millis(3_300),
+                VenueCommand::QueryOrder {
+                    slot,
+                    venue_order_id: VenueOrderId::new("v-missing").unwrap(),
+                },
+            )
+            .await;
+        assert!(matches!(
+            query_missing,
+            VenueEvent::TransientReadError {
+                family: EndpointFamily::OrdersRead,
+                ..
+            }
+        ));
     }
 }
