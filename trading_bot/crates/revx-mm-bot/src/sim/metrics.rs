@@ -33,8 +33,18 @@ impl BenchmarkTracker {
 
     /// Evaluates $V_t^{\text{bench}} = c_0 (0.5 + 0.5 \cdot P_t / P_0)$ and updates running drawdown (`REQ-EVAL-002`).
     pub fn observe_mid(&mut self, mid_px: f64) -> f64 {
-        let _ = (self, mid_px);
-        todo!("Phase 3: REQ-EVAL-002")
+        let v_bench = self.initial_equity_quote * (0.5 + (0.5 * mid_px) / self.initial_mid_p0);
+        self.latest_equity_quote = v_bench;
+        if v_bench > self.peak_equity_quote {
+            self.peak_equity_quote = v_bench;
+        }
+        if self.peak_equity_quote > 0.0 {
+            let dd = ((self.peak_equity_quote - v_bench) / self.peak_equity_quote).clamp(0.0, 1.0);
+            if dd > self.max_drawdown {
+                self.max_drawdown = dd;
+            }
+        }
+        v_bench
     }
 
     /// Initial quote equity $c_0$.
@@ -112,20 +122,17 @@ pub struct EvaluationReport {
 /// Streaming collector tracking strategy quote equity, 50/50 benchmark equity, and per-tick invariants (`REQ-EVAL-002`, `REQ-EVAL-003`).
 #[derive(Debug, Clone)]
 pub struct MetricsCollector {
-    #[allow(dead_code)] // Phase 2 stub
     benchmark: Option<BenchmarkTracker>,
-    #[allow(dead_code)] // Phase 2 stub
     strategy_peak_quote: f64,
-    #[allow(dead_code)] // Phase 2 stub
+    strategy_latest_quote: f64,
     strategy_mdd: f64,
-    #[allow(dead_code)] // Phase 2 stub
     total_fills: u64,
-    #[allow(dead_code)] // Phase 2 stub
     net_skip_shift_steps: i64,
-    #[allow(dead_code)] // Phase 2 stub
     ticks_audited: u64,
-    #[allow(dead_code)] // Phase 2 stub
     max_active_per_side: usize,
+    bijection_preserved: bool,
+    non_negative_balances_preserved: bool,
+    post_only_bounds_preserved: bool,
 }
 
 impl MetricsCollector {
@@ -134,11 +141,15 @@ impl MetricsCollector {
         Self {
             benchmark: None,
             strategy_peak_quote: 0.0,
+            strategy_latest_quote: 0.0,
             strategy_mdd: 0.0,
             total_fills: 0,
             net_skip_shift_steps: 0,
             ticks_audited: 0,
             max_active_per_side: 0,
+            bijection_preserved: true,
+            non_negative_balances_preserved: true,
+            post_only_bounds_preserved: true,
         }
     }
 
@@ -152,27 +163,165 @@ impl MetricsCollector {
         fills_on_tick: usize,
         skip_shift_steps: i32,
     ) -> Result<(), SimError> {
-        let _ = (
-            self,
-            tick,
-            balances,
-            slots,
-            desired,
-            fills_on_tick,
-            skip_shift_steps,
-        );
-        todo!("Phase 3: REQ-EVAL-002, REQ-EVAL-003")
+        // 1. Bijection invariant (`REQ-STR-004`, `REQ-EVAL-003`).
+        if !slots.verify_bijection() {
+            self.bijection_preserved = false;
+            return Err(SimError::InvariantViolation(String::from(
+                "grid slots violated {1..=200} bijection (sum != 20,100)",
+            )));
+        }
+
+        // 2. Active order count per side cap (`<= 2`) (`REQ-CFG-001`, `REQ-EVAL-003`).
+        let buy_count = desired.buys.iter().filter(|x| x.is_some()).count();
+        let sell_count = desired.sells.iter().filter(|x| x.is_some()).count();
+        let side_max = buy_count.max(sell_count);
+        if side_max > self.max_active_per_side {
+            self.max_active_per_side = side_max;
+        }
+        if side_max > crate::config::ACTIVE_ORDERS_PER_SIDE {
+            return Err(SimError::InvariantViolation(format!(
+                "active orders per side ({side_max}) exceeded cap ({})",
+                crate::config::ACTIVE_ORDERS_PER_SIDE
+            )));
+        }
+
+        // 3. POST_ONLY BBO bounds on desired quotes (`REQ-STR-008`, `REQ-EVAL-003`).
+        for buy in desired.buys.iter().flatten() {
+            if buy.price >= tick.best_ask() {
+                self.post_only_bounds_preserved = false;
+                return Err(SimError::InvariantViolation(format!(
+                    "emitted Buy quote price {} >= best_ask {}",
+                    buy.price,
+                    tick.best_ask()
+                )));
+            }
+        }
+        for sell in desired.sells.iter().flatten() {
+            if sell.price <= tick.best_bid() {
+                self.post_only_bounds_preserved = false;
+                return Err(SimError::InvariantViolation(format!(
+                    "emitted Sell quote price {} <= best_bid {}",
+                    sell.price,
+                    tick.best_bid()
+                )));
+            }
+        }
+
+        // 4. Non-negative balances & mark-to-mid strategy equity (`REQ-VEN-004`, `REQ-EVAL-003`).
+        let total_quote = balances
+            .total_quote()
+            .map_err(crate::core::EngineError::Money)?;
+        let total_base = balances
+            .total_base()
+            .map_err(crate::core::EngineError::Money)?;
+        let mid_px = tick.mid_f64();
+        let v_strat = total_quote.as_decimal().to_f64() + total_base.as_decimal().to_f64() * mid_px;
+        if !v_strat.is_finite() || v_strat <= 0.0 {
+            self.non_negative_balances_preserved = false;
+            return Err(SimError::InvariantViolation(format!(
+                "non-positive strategy mark-to-mid equity: {v_strat}"
+            )));
+        }
+
+        // 5. Benchmark initialization / update (`REQ-EVAL-002`).
+        match &mut self.benchmark {
+            None => {
+                let mut bench = BenchmarkTracker::new(v_strat, mid_px);
+                bench.observe_mid(mid_px);
+                self.benchmark = Some(bench);
+                self.strategy_peak_quote = v_strat;
+                self.strategy_latest_quote = v_strat;
+            }
+            Some(bench) => {
+                bench.observe_mid(mid_px);
+                self.strategy_latest_quote = v_strat;
+                if v_strat > self.strategy_peak_quote {
+                    self.strategy_peak_quote = v_strat;
+                }
+                if self.strategy_peak_quote > 0.0 {
+                    let dd = ((self.strategy_peak_quote - v_strat) / self.strategy_peak_quote)
+                        .clamp(0.0, 1.0);
+                    if dd > self.strategy_mdd {
+                        self.strategy_mdd = dd;
+                    }
+                }
+            }
+        }
+
+        self.total_fills = self.total_fills.saturating_add(fills_on_tick as u64);
+        self.net_skip_shift_steps = self
+            .net_skip_shift_steps
+            .saturating_add(i64::from(skip_shift_steps));
+        self.ticks_audited = self.ticks_audited.saturating_add(1);
+        Ok(())
     }
 
     /// Finalizes the `EvaluationReport` at the end of the replay window (`REQ-EVAL-003`).
     pub fn finalize(self) -> Result<EvaluationReport, SimError> {
-        let _ = self;
-        todo!("Phase 3: REQ-EVAL-003")
+        let Some(bench) = self.benchmark else {
+            return Err(SimError::ManifestIntegrity(String::from(
+                "cannot finalize metrics with zero valid ticks",
+            )));
+        };
+
+        let c0 = bench.initial_equity_quote();
+        let v_strat_end = self.strategy_latest_quote;
+        let v_bench_end = bench.latest_equity_quote();
+
+        let r_strat = (v_strat_end - c0) / c0;
+        let r_bench = (v_bench_end - c0) / c0;
+        let r_excess = r_strat - r_bench;
+
+        let mdd_strat = self.strategy_mdd;
+        let mdd_bench = bench.max_drawdown();
+        let delta_mdd = mdd_strat - mdd_bench;
+        let ratio_mdd = mdd_strat / mdd_bench.max(1e-12);
+
+        Ok(EvaluationReport {
+            initial_equity_quote: c0,
+            final_strategy_equity_quote: v_strat_end,
+            final_benchmark_equity_quote: v_bench_end,
+            strategy_return: r_strat,
+            benchmark_return: r_bench,
+            excess_return: r_excess,
+            strategy_max_drawdown: mdd_strat,
+            benchmark_max_drawdown: mdd_bench,
+            relative_drawdown_diff: delta_mdd,
+            relative_drawdown_ratio: ratio_mdd,
+            total_fills: self.total_fills,
+            net_skip_shift_steps: self.net_skip_shift_steps,
+            audit: InvariantAuditSummary {
+                ticks_audited: self.ticks_audited,
+                bijection_preserved: self.bijection_preserved,
+                max_active_orders_per_side: self.max_active_per_side,
+                non_negative_balances_preserved: self.non_negative_balances_preserved,
+                post_only_bounds_preserved: self.post_only_bounds_preserved,
+            },
+        })
     }
 }
 
 impl Default for MetricsCollector {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn benchmark_tracker_evaluates_50_50_static_curve_and_drawdown() {
+        let mut b = BenchmarkTracker::new(10_000.0, 100.0);
+        // Mid doubles from 100 -> 200: 50/50 benchmark goes from 10,000 -> 5,000 + 50 * 200 = 15,000
+        let v_up = b.observe_mid(200.0);
+        assert!((v_up - 15_000.0).abs() < 1e-9);
+        assert!((b.max_drawdown() - 0.0).abs() < 1e-12);
+
+        // Mid drops back to 100: equity drops from peak 15,000 -> 10,000 (drawdown = 5,000 / 15,000 = 1/3)
+        let v_down = b.observe_mid(100.0);
+        assert!((v_down - 10_000.0).abs() < 1e-9);
+        assert!((b.max_drawdown() - (1.0 / 3.0)).abs() < 1e-12);
     }
 }
