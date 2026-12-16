@@ -13,7 +13,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 pub use crate::domain::{ACTIVE_ORDERS_PER_SIDE, NB_BARS, TRIANGULAR_DENOM, TradingPair};
-use crate::domain::{BaseQty, PairRules, QuoteAmount};
+use crate::domain::{BaseQty, FixedDecimal, PairRules, Price, QuoteAmount};
 
 /// Process/dotenv variable key specifying the spot base asset ticker (`REQ-CFG-005`).
 pub const ENV_TARGET_BASE_CURRENCY: &str = "TARGET_BASE_CURRENCY";
@@ -71,6 +71,12 @@ pub const VISIBILITY_GRACE_MS: u64 = 600;
 
 /// Default canonical offline benchmark starting total quote equity (`10,000` whole quote units) (`REQ-EVAL-002`).
 pub const DEFAULT_SIM_INITIAL_EQUITY_QUOTE: u128 = 10_000;
+
+/// Default relative path to `market_data/MANIFEST.json` (`REQ-SIM-002`).
+pub const DEFAULT_MANIFEST_REL_PATH: &str = "market_data/MANIFEST.json";
+
+/// Default live order-book polling interval (`250 ms >= CLIENT_MIN_INTERVAL_MS = 112 ms`) (`REQ-VEN-006`).
+pub const DEFAULT_LIVE_POLL_INTERVAL_MS: u64 = 250;
 
 /// CLI, dotenv, and trading-pair validation errors (`REQ-CFG-005`, `REQ-CFG-006`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -228,8 +234,267 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let _ = (args, pair);
-    todo!("Phase 3/4: REQ-CFG-006")
+    let tokens: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
+    let Some(subcmd) = tokens.first() else {
+        return Err(ConfigError::MissingSubcommand);
+    };
+
+    match subcmd.as_str() {
+        "sim" => parse_sim_args(&tokens[1..], pair),
+        "live" => parse_live_args(&tokens[1..], pair),
+        other if is_forbidden_tuning_flag(other) => {
+            Err(ConfigError::UnsupportedTuningOverride(other.to_string()))
+        }
+        other => Err(ConfigError::UnknownSubcommand(other.to_string())),
+    }
+}
+
+fn is_forbidden_tuning_flag(flag: &str) -> bool {
+    let key = flag.split('=').next().unwrap_or(flag);
+    matches!(
+        key,
+        "--nb-bars"
+            | "--bars"
+            | "--grid-step"
+            | "--grid-step-ln"
+            | "--grid-half-range"
+            | "--grid-half-range-ln"
+            | "--active-orders"
+            | "--active-orders-per-side"
+            | "--max-active-orders"
+            | "--ema-horizon"
+            | "--ema-horizon-secs"
+            | "--deadband-window"
+            | "--deadband-window-secs"
+            | "--deadband-window-ms"
+            | "--startup-shift-penalty"
+            | "--shift-penalty-weight"
+            | "--max-skip-shift-steps"
+            | "--pacing-rps"
+            | "--client-pacing-rps"
+            | "--client-min-interval-ms"
+            | "--visibility-grace-ms"
+            | "--retry-after-ms"
+            | "--triangular-denom"
+    )
+}
+
+fn next_flag_value<'a>(
+    flag: &str,
+    inline_val: Option<&'a str>,
+    iter: &mut std::slice::Iter<'a, String>,
+) -> Result<&'a str, ConfigError> {
+    if let Some(v) = inline_val {
+        if v.is_empty() {
+            return Err(ConfigError::InvalidArgument(format!(
+                "`{flag}` requires a non-empty value"
+            )));
+        }
+        return Ok(v);
+    }
+    match iter.next() {
+        Some(v) if !v.is_empty() => Ok(v.as_str()),
+        _ => Err(ConfigError::InvalidArgument(format!(
+            "`{flag}` requires a value"
+        ))),
+    }
+}
+
+fn parse_positive_f64(flag: &str, raw: &str) -> Result<f64, ConfigError> {
+    let val = raw.parse::<f64>().map_err(|_| {
+        ConfigError::InvalidArgument(format!("invalid numeric value `{raw}` for `{flag}`"))
+    })?;
+    if !val.is_finite() || val <= 0.0 {
+        return Err(ConfigError::InvalidArgument(format!(
+            "`{flag}` must be finite and > 0 (got `{raw}`)"
+        )));
+    }
+    Ok(val)
+}
+
+fn default_sim_pair_rules(pair: TradingPair) -> Result<PairRules, ConfigError> {
+    let price_step = Price::from_raw(1, 2)
+        .map_err(|e| ConfigError::InvalidArgument(format!("default price_step: {e}")))?;
+    let quote_settle_step = QuoteAmount::from_raw(1, 2)
+        .map_err(|e| ConfigError::InvalidArgument(format!("default quote_settle_step: {e}")))?;
+    let base_step = BaseQty::from_raw(1, 8)
+        .map_err(|e| ConfigError::InvalidArgument(format!("default base_step: {e}")))?;
+    let min_base_size = BaseQty::from_raw(1, 5)
+        .map_err(|e| ConfigError::InvalidArgument(format!("default min_base_size: {e}")))?;
+    let min_quote_size = QuoteAmount::from_raw(1, 0)
+        .map_err(|e| ConfigError::InvalidArgument(format!("default min_quote_size: {e}")))?;
+    PairRules::try_new(
+        pair,
+        price_step,
+        quote_settle_step,
+        base_step,
+        min_base_size,
+        min_quote_size,
+    )
+    .map_err(|e| ConfigError::InvalidArgument(e.to_string()))
+}
+
+fn parse_sim_args(args: &[String], pair: TradingPair) -> Result<RunMode, ConfigError> {
+    let mut manifest_path = PathBuf::from(DEFAULT_MANIFEST_REL_PATH);
+    let mut initial_quote: Option<QuoteAmount> = None;
+    let mut initial_base: Option<BaseQty> = None;
+    let mut ema_seed: Option<f64> = None;
+
+    let mut price_step_opt: Option<Price> = None;
+    let mut quote_settle_step_opt: Option<QuoteAmount> = None;
+    let mut base_step_opt: Option<BaseQty> = None;
+    let mut min_base_opt: Option<BaseQty> = None;
+    let mut min_quote_opt: Option<QuoteAmount> = None;
+
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if is_forbidden_tuning_flag(arg) {
+            return Err(ConfigError::UnsupportedTuningOverride(arg.clone()));
+        }
+        let (flag, inline) = match arg.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (arg.as_str(), None),
+        };
+        match flag {
+            "--manifest" => {
+                let v = next_flag_value(flag, inline, &mut iter)?;
+                manifest_path = PathBuf::from(v);
+            }
+            "--initial-quote" => {
+                let v = next_flag_value(flag, inline, &mut iter)?;
+                let dec = FixedDecimal::parse_strict(v).map_err(|e| {
+                    ConfigError::InvalidArgument(format!("`{flag}` invalid decimal `{v}`: {e}"))
+                })?;
+                initial_quote = Some(QuoteAmount::new(dec));
+            }
+            "--initial-base" => {
+                let v = next_flag_value(flag, inline, &mut iter)?;
+                let dec = FixedDecimal::parse_strict(v).map_err(|e| {
+                    ConfigError::InvalidArgument(format!("`{flag}` invalid decimal `{v}`: {e}"))
+                })?;
+                initial_base = Some(BaseQty::new(dec));
+            }
+            "--ema-seed" => {
+                let v = next_flag_value(flag, inline, &mut iter)?;
+                ema_seed = Some(parse_positive_f64(flag, v)?);
+            }
+            "--price-step" => {
+                let v = next_flag_value(flag, inline, &mut iter)?;
+                let p = Price::parse_wire(v).map_err(|e| {
+                    ConfigError::InvalidArgument(format!("`{flag}` invalid price step `{v}`: {e}"))
+                })?;
+                price_step_opt = Some(p);
+            }
+            "--quote-settle-step" => {
+                let v = next_flag_value(flag, inline, &mut iter)?;
+                let q = QuoteAmount::parse_wire(v).map_err(|e| {
+                    ConfigError::InvalidArgument(format!("`{flag}` invalid quote step `{v}`: {e}"))
+                })?;
+                quote_settle_step_opt = Some(q);
+            }
+            "--base-step" => {
+                let v = next_flag_value(flag, inline, &mut iter)?;
+                let b = BaseQty::parse_wire(v).map_err(|e| {
+                    ConfigError::InvalidArgument(format!("`{flag}` invalid base step `{v}`: {e}"))
+                })?;
+                base_step_opt = Some(b);
+            }
+            "--min-base-size" => {
+                let v = next_flag_value(flag, inline, &mut iter)?;
+                let b = BaseQty::parse_wire(v).map_err(|e| {
+                    ConfigError::InvalidArgument(format!(
+                        "`{flag}` invalid min base size `{v}`: {e}"
+                    ))
+                })?;
+                min_base_opt = Some(b);
+            }
+            "--min-quote-size" => {
+                let v = next_flag_value(flag, inline, &mut iter)?;
+                let q = QuoteAmount::parse_wire(v).map_err(|e| {
+                    ConfigError::InvalidArgument(format!(
+                        "`{flag}` invalid min quote size `{v}`: {e}"
+                    ))
+                })?;
+                min_quote_opt = Some(q);
+            }
+            other => {
+                return Err(ConfigError::InvalidArgument(format!(
+                    "unrecognized `sim` flag `{other}`"
+                )));
+            }
+        }
+    }
+
+    let defaults = default_sim_pair_rules(pair.clone())?;
+    let rules = PairRules::try_new(
+        pair.clone(),
+        price_step_opt.unwrap_or(defaults.price_step),
+        quote_settle_step_opt.unwrap_or(defaults.quote_settle_step),
+        base_step_opt.unwrap_or(defaults.base_step),
+        min_base_opt.unwrap_or(defaults.min_base_size),
+        min_quote_opt.unwrap_or(defaults.min_quote_size),
+    )
+    .map_err(|e| ConfigError::InvalidArgument(e.to_string()))?;
+
+    Ok(RunMode::Sim(Box::new(SimRunConfig {
+        pair,
+        rules,
+        manifest_path,
+        initial_quote,
+        initial_base,
+        ema_seed,
+    })))
+}
+
+fn parse_live_args(args: &[String], pair: TradingPair) -> Result<RunMode, ConfigError> {
+    let mut env_file: Option<PathBuf> = None;
+    let mut poll_interval_ms: u64 = DEFAULT_LIVE_POLL_INTERVAL_MS;
+    let mut ema_seed: Option<f64> = None;
+
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if is_forbidden_tuning_flag(arg) {
+            return Err(ConfigError::UnsupportedTuningOverride(arg.clone()));
+        }
+        let (flag, inline) = match arg.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (arg.as_str(), None),
+        };
+        match flag {
+            "--env-file" => {
+                let v = next_flag_value(flag, inline, &mut iter)?;
+                env_file = Some(PathBuf::from(v));
+            }
+            "--poll-interval-ms" => {
+                let v = next_flag_value(flag, inline, &mut iter)?;
+                let ms = v.parse::<u64>().map_err(|_| {
+                    ConfigError::InvalidArgument(format!("invalid integer `{v}` for `{flag}`"))
+                })?;
+                if ms < CLIENT_MIN_INTERVAL_MS {
+                    return Err(ConfigError::InvalidArgument(format!(
+                        "`{flag}` ({ms} ms) must be >= CLIENT_MIN_INTERVAL_MS ({CLIENT_MIN_INTERVAL_MS} ms)"
+                    )));
+                }
+                poll_interval_ms = ms;
+            }
+            "--ema-seed" => {
+                let v = next_flag_value(flag, inline, &mut iter)?;
+                ema_seed = Some(parse_positive_f64(flag, v)?);
+            }
+            other => {
+                return Err(ConfigError::InvalidArgument(format!(
+                    "unrecognized `live` flag `{other}`"
+                )));
+            }
+        }
+    }
+
+    Ok(RunMode::Live(LiveRunConfig {
+        pair,
+        env_file,
+        poll_interval_ms,
+        ema_seed,
+    }))
 }
 
 #[cfg(test)]
@@ -307,5 +572,48 @@ mod tests {
             resolve_trading_pair(Some("USD"), Some("USD"), None),
             Err(ConfigError::InvalidTradingPair(_))
         ));
+    }
+
+    #[test]
+    fn parse_cli_args_rejects_locked_strategy_tuning_overrides() {
+        let pair = TradingPair::try_new("SOL", "USD").unwrap();
+        assert_eq!(
+            parse_cli_args(["--nb-bars=100"], pair.clone()),
+            Err(ConfigError::UnsupportedTuningOverride(
+                "--nb-bars=100".into()
+            ))
+        );
+        assert_eq!(
+            parse_cli_args(["sim", "--grid-step-ln", "0.001"], pair.clone()),
+            Err(ConfigError::UnsupportedTuningOverride(
+                "--grid-step-ln".into()
+            ))
+        );
+        assert_eq!(
+            parse_cli_args(["live", "--ema-horizon-secs=3600"], pair.clone()),
+            Err(ConfigError::UnsupportedTuningOverride(
+                "--ema-horizon-secs=3600".into()
+            ))
+        );
+        assert!(matches!(
+            parse_cli_args(["live", "--poll-interval-ms=50"], pair.clone()),
+            Err(ConfigError::InvalidArgument(_))
+        ));
+
+        let sim = parse_cli_args(
+            [
+                "sim",
+                "--manifest=market_data/MANIFEST.json",
+                "--initial-quote=5000",
+                "--initial-base=0.1",
+                "--ema-seed=50000",
+            ],
+            pair.clone(),
+        )
+        .unwrap();
+        assert!(matches!(sim, RunMode::Sim(_)));
+
+        let live = parse_cli_args(["live", "--poll-interval-ms=250"], pair).unwrap();
+        assert!(matches!(live, RunMode::Live(_)));
     }
 }

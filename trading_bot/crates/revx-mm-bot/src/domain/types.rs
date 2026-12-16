@@ -171,8 +171,10 @@ pub struct GridSlot {
     pub side: BarSide,
     /// Unique triangular bar weight number in `1..=200`.
     pub bar_num: BarNum,
-    /// Hysteresis latch set on fill until mid clears by `0.5 * delta_t` + BBO passive (`REQ-STR-009`).
+    /// Hysteresis latch set on fill until mid clears by `0.5 * delta_t` + BBO passive + non-losing fill gate (`REQ-STR-009`).
     pub pending_rearm: bool,
+    /// Quantized execution price of the most recent fill on this slot (`None` prior to first fill) (`REQ-STR-009`).
+    pub last_fill_price: Option<Price>,
 }
 
 /// Bitmap of slots currently holding active or pending-reconciliation venue orders (`REQ-STR-010`).
@@ -213,8 +215,19 @@ pub struct BookTick {
 impl BookTick {
     /// Validates strict uncrossed book inequality `best_bid < best_ask` (`REQ-STR-001`).
     pub fn try_new(ts: TsMs, best_bid: Price, best_ask: Price) -> Result<Self, DomainTypeError> {
-        let _ = (ts, best_bid, best_ask);
-        todo!("Phase 3: REQ-STR-001")
+        if best_bid >= best_ask {
+            return Err(DomainTypeError::DegenerateBookTick);
+        }
+        let bid_f = best_bid.as_decimal().to_f64();
+        let ask_f = best_ask.as_decimal().to_f64();
+        if !bid_f.is_finite() || !ask_f.is_finite() || bid_f <= 0.0 || ask_f <= bid_f {
+            return Err(DomainTypeError::DegenerateBookTick);
+        }
+        Ok(Self {
+            ts,
+            best_bid,
+            best_ask,
+        })
     }
 
     /// Tick timestamp in milliseconds.
@@ -234,14 +247,14 @@ impl BookTick {
 
     /// Analytical mid price $P_t = (B_t + A_t) / 2$ (`REQ-STR-001`).
     pub fn mid_f64(&self) -> f64 {
-        let _ = self;
-        todo!("Phase 3: REQ-STR-001")
+        0.5 * (self.best_bid.as_decimal().to_f64() + self.best_ask.as_decimal().to_f64())
     }
 
     /// Analytical top-of-book log-spread $\ell_t = \ln(A_t / B_t) > 0$ (`REQ-STR-001`, `REQ-STR-002`).
     pub fn ln_spread(&self) -> f64 {
-        let _ = self;
-        todo!("Phase 3: REQ-STR-001, REQ-STR-002")
+        let bid_f = self.best_bid.as_decimal().to_f64();
+        let ask_f = self.best_ask.as_decimal().to_f64();
+        (ask_f / bid_f).ln()
     }
 }
 
@@ -324,8 +337,50 @@ impl ClientCid {
 
     /// Formats `self` into a lowercase 36-character hyphenated UUID v4 string (`REQ-EXEC-001`).
     pub fn to_hyphenated_string(&self) -> String {
-        let _ = self;
-        todo!("Phase 4: REQ-EXEC-001")
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(36);
+        for (i, &byte) in self.0.iter().enumerate() {
+            if matches!(i, 4 | 6 | 8 | 10) {
+                out.push('-');
+            }
+            out.push(char::from(HEX[usize::from(byte >> 4)]));
+            out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+        out
+    }
+
+    /// Parses a 36-character hyphenated RFC 4122 UUID v4 string (`REQ-EXEC-001`).
+    pub fn parse_hyphenated(raw: &str) -> Result<Self, DomainTypeError> {
+        let bytes = raw.as_bytes();
+        if bytes.len() != 36
+            || bytes[8] != b'-'
+            || bytes[13] != b'-'
+            || bytes[18] != b'-'
+            || bytes[23] != b'-'
+        {
+            return Err(DomainTypeError::InvalidUuidV4);
+        }
+        let mut out = [0u8; 16];
+        let mut src_idx = 0usize;
+        for slot in &mut out {
+            if matches!(src_idx, 8 | 13 | 18 | 23) {
+                src_idx += 1;
+            }
+            let hi = decode_hex_nibble(bytes[src_idx]).ok_or(DomainTypeError::InvalidUuidV4)?;
+            let lo = decode_hex_nibble(bytes[src_idx + 1]).ok_or(DomainTypeError::InvalidUuidV4)?;
+            *slot = (hi << 4) | lo;
+            src_idx += 2;
+        }
+        Self::from_v4_bytes(out)
+    }
+}
+
+const fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -534,4 +589,52 @@ pub enum VenueEvent {
     },
     /// Fatal authentication, clock, redirect, or configuration error requiring immediate halt (`REQ-EXEC-005`).
     FatalError { reason: String, at: TsMs },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bar_num_and_slot_idx_enforce_bounds_and_log_offsets() {
+        assert!(BarNum::new(0).is_err());
+        assert!(BarNum::new(201).is_err());
+        assert_eq!(BarNum::new(1).unwrap().get(), 1);
+        assert_eq!(BarNum::new(200).unwrap().get(), 200);
+
+        assert!(SlotIdx::from_usize(200).is_err());
+        let s0 = SlotIdx::from_usize(0).unwrap();
+        let s199 = SlotIdx::from_usize(199).unwrap();
+        assert!((s0.log_offset_ln(1e-4) - (-0.00995)).abs() < 1e-12);
+        assert!((s199.log_offset_ln(1e-4) - 0.00995).abs() < 1e-12);
+    }
+
+    #[test]
+    fn book_tick_rejects_locked_or_crossed_books() {
+        let p100 = Price::parse_wire("100").unwrap();
+        let p101 = Price::parse_wire("101").unwrap();
+        let ts = TsMs::from_millis(1_000);
+
+        assert!(BookTick::try_new(ts, p100, p100).is_err());
+        assert!(BookTick::try_new(ts, p101, p100).is_err());
+
+        let tick = BookTick::try_new(ts, p100, p101).unwrap();
+        assert!((tick.mid_f64() - 100.5).abs() < 1e-12);
+        assert!(tick.ln_spread() > 0.0);
+    }
+
+    #[test]
+    fn client_cid_round_trips_rfc4122_uuid_v4() {
+        let cid = ClientCid::stamp_random_v4([
+            0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xff, 0xee, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+            0x66, 0x77,
+        ]);
+        let s = cid.to_hyphenated_string();
+        assert_eq!(s.len(), 36);
+        let parsed = ClientCid::parse_hyphenated(&s).unwrap();
+        assert_eq!(parsed, cid);
+
+        // Non-v4 version byte rejected:
+        assert!(ClientCid::parse_hyphenated("550e8400-e29b-11d4-a716-446655440000").is_err());
+    }
 }

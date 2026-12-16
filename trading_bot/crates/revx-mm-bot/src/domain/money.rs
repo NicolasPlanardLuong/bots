@@ -138,8 +138,40 @@ pub struct FixedDecimal {
 
 impl Ord for FixedDecimal {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        let _ = (self, other);
-        todo!("Phase 3: REQ-VEN-003")
+        if self.mantissa == 0 && other.mantissa == 0 {
+            return std::cmp::Ordering::Equal;
+        }
+        let pow_self = pow10_u128(self.scale);
+        let pow_other = pow10_u128(other.scale);
+        match (pow_self, pow_other) {
+            (Some(ps), Some(po)) => {
+                let int_self = self.mantissa / ps;
+                let int_other = other.mantissa / po;
+                match int_self.cmp(&int_other) {
+                    std::cmp::Ordering::Equal => {
+                        let frac_self = self.mantissa % ps;
+                        let frac_other = other.mantissa % po;
+                        if self.scale == other.scale {
+                            frac_self.cmp(&frac_other)
+                        } else if self.scale < other.scale {
+                            let diff = other.scale - self.scale;
+                            match pow10_u128(diff).and_then(|f| frac_self.checked_mul(f)) {
+                                Some(scaled) => scaled.cmp(&frac_other),
+                                None => std::cmp::Ordering::Greater,
+                            }
+                        } else {
+                            let diff = self.scale - other.scale;
+                            match pow10_u128(diff).and_then(|f| frac_other.checked_mul(f)) {
+                                Some(scaled) => frac_self.cmp(&scaled),
+                                None => std::cmp::Ordering::Less,
+                            }
+                        }
+                    }
+                    ord => ord,
+                }
+            }
+            _ => self.mantissa.cmp(&other.mantissa),
+        }
     }
 }
 
@@ -147,6 +179,57 @@ impl PartialOrd for FixedDecimal {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
+}
+
+const fn pow10_u128(exp: u32) -> Option<u128> {
+    if exp > 38 {
+        None
+    } else {
+        10u128.checked_pow(exp)
+    }
+}
+
+///Exact `u128 * u128 -> u256` represented as `(hi, lo)` where `val = hi * 2^128 + lo`.
+const fn mul_u128_wide(a: u128, b: u128) -> (u128, u128) {
+    let mask = 0xFFFF_FFFF_FFFF_FFFFu128;
+    let a0 = a & mask;
+    let a1 = a >> 64;
+    let b0 = b & mask;
+    let b1 = b >> 64;
+
+    let p00 = a0 * b0;
+    let p01 = a0 * b1;
+    let p10 = a1 * b0;
+    let p11 = a1 * b1;
+
+    let mid = (p00 >> 64) + (p01 & mask) + (p10 & mask);
+    let hi = p11 + (p01 >> 64) + (p10 >> 64) + (mid >> 64);
+    let lo = (p00 & mask) | (mid << 64);
+    (hi, lo)
+}
+
+/// Divides 256-bit unsigned `(hi, lo)` by `d > 0`, returning `Some((quotient, remainder > 0))` if quotient fits in `u128`.
+fn div_u256_by_u128(hi: u128, lo: u128, d: u128) -> Option<(u128, bool)> {
+    if d == 0 || hi >= d {
+        return None;
+    }
+    if hi == 0 {
+        return Some((lo / d, !lo.is_multiple_of(d)));
+    }
+    let mut rem = hi;
+    let mut q = 0u128;
+    let mut bit = 127i32;
+    while bit >= 0 {
+        let carry = (rem >> 127) != 0;
+        let in_bit = (lo >> (bit as u32)) & 1;
+        rem = (rem << 1) | in_bit;
+        if carry || rem >= d {
+            rem = rem.wrapping_sub(d);
+            q |= 1u128 << (bit as u32);
+        }
+        bit -= 1;
+    }
+    Some((q, rem != 0))
 }
 
 impl FixedDecimal {
@@ -174,6 +257,21 @@ impl FixedDecimal {
         Ok(Self { mantissa, scale })
     }
 
+    /// Constructs a `FixedDecimal` allowing transient input scale `> MAX_SCALE` as long as trailing zeros reduce it to `<= MAX_SCALE`.
+    fn from_unnormalized(mut mantissa: u128, mut scale: u32) -> Result<Self, MoneyError> {
+        if mantissa == 0 {
+            return Ok(Self::ZERO);
+        }
+        while scale > 0 && mantissa.is_multiple_of(10) {
+            mantissa /= 10;
+            scale -= 1;
+        }
+        if scale > Self::MAX_SCALE {
+            return Err(MoneyError::Overflow);
+        }
+        Ok(Self { mantissa, scale })
+    }
+
     /// Returns the unscaled integer mantissa (`REQ-VEN-003`).
     pub const fn mantissa(self) -> u128 {
         self.mantissa
@@ -189,22 +287,252 @@ impl FixedDecimal {
         self.mantissa == 0
     }
 
+    /// Analytical `f64` conversion strictly for read-only continuous coordinates ($P_t$, $c_t$, $\ell_t$).
+    pub fn to_f64(self) -> f64 {
+        if self.mantissa == 0 {
+            return 0.0;
+        }
+        match pow10_u128(self.scale) {
+            Some(denom) => {
+                let int_part = self.mantissa / denom;
+                let frac_part = self.mantissa % denom;
+                (int_part as f64) + (frac_part as f64) / (denom as f64)
+            }
+            None => (self.mantissa as f64) * 10f64.powi(-(self.scale as i32)),
+        }
+    }
+
+    /// Checked addition of two `FixedDecimal` values (`REQ-VEN-003`).
+    pub fn checked_add(self, rhs: Self) -> Result<Self, MoneyError> {
+        if self.is_zero() {
+            return Ok(rhs);
+        }
+        if rhs.is_zero() {
+            return Ok(self);
+        }
+        let target_scale = self.scale.max(rhs.scale);
+        let lhs_factor = pow10_u128(target_scale - self.scale).ok_or(MoneyError::Overflow)?;
+        let rhs_factor = pow10_u128(target_scale - rhs.scale).ok_or(MoneyError::Overflow)?;
+        let lhs_m = self
+            .mantissa
+            .checked_mul(lhs_factor)
+            .ok_or(MoneyError::Overflow)?;
+        let rhs_m = rhs
+            .mantissa
+            .checked_mul(rhs_factor)
+            .ok_or(MoneyError::Overflow)?;
+        let sum = lhs_m.checked_add(rhs_m).ok_or(MoneyError::Overflow)?;
+        Self::from_raw(sum, target_scale)
+    }
+
+    /// Checked subtraction `self - rhs` (`REQ-VEN-003`).
+    pub fn checked_sub(self, rhs: Self) -> Result<Self, MoneyError> {
+        if rhs.is_zero() {
+            return Ok(self);
+        }
+        if self < rhs {
+            return Err(MoneyError::Underflow);
+        }
+        let target_scale = self.scale.max(rhs.scale);
+        let lhs_factor = pow10_u128(target_scale - self.scale).ok_or(MoneyError::Overflow)?;
+        let rhs_factor = pow10_u128(target_scale - rhs.scale).ok_or(MoneyError::Overflow)?;
+        let lhs_m = self
+            .mantissa
+            .checked_mul(lhs_factor)
+            .ok_or(MoneyError::Overflow)?;
+        let rhs_m = rhs
+            .mantissa
+            .checked_mul(rhs_factor)
+            .ok_or(MoneyError::Overflow)?;
+        let diff = lhs_m.checked_sub(rhs_m).ok_or(MoneyError::Underflow)?;
+        Self::from_raw(diff, target_scale)
+    }
+
+    /// Exact checked multiplication `self * rhs` (`REQ-VEN-003`, `REQ-VEN-004`).
+    pub fn checked_mul(self, rhs: Self) -> Result<Self, MoneyError> {
+        if self.is_zero() || rhs.is_zero() {
+            return Ok(Self::ZERO);
+        }
+        let raw_scale = self
+            .scale
+            .checked_add(rhs.scale)
+            .ok_or(MoneyError::Overflow)?;
+        let (mut hi, mut lo) = mul_u128_wide(self.mantissa, rhs.mantissa);
+        let mut scale = raw_scale;
+        while hi > 0 && scale > 0 {
+            // Divide by 10 only if exact multiple of 10; otherwise product cannot fit in u128 at exact scale.
+            let Some((q, rem_nonzero)) = div_u256_by_u128(hi, lo, 10) else {
+                // hi >= 10: do two-limb division by 10
+                let q_hi = hi / 10;
+                let r_hi = hi % 10;
+                let Some((q_lo, r_lo_nz)) = div_u256_by_u128(r_hi, lo, 10) else {
+                    return Err(MoneyError::Overflow);
+                };
+                if r_lo_nz {
+                    return Err(MoneyError::Overflow);
+                }
+                hi = q_hi;
+                lo = q_lo;
+                scale -= 1;
+                continue;
+            };
+            if rem_nonzero {
+                return Err(MoneyError::Overflow);
+            }
+            hi = 0;
+            lo = q;
+            scale -= 1;
+        }
+        if hi != 0 {
+            return Err(MoneyError::Overflow);
+        }
+        Self::from_unnormalized(lo, scale)
+    }
+
+    /// Exact division `floor((self * num) / denom)` evaluated at `target_scale` (`<= MAX_SCALE`) (`REQ-STR-008`).
+    pub fn mul_ratio_floor_at_scale(
+        self,
+        num: u128,
+        denom: u128,
+        target_scale: u32,
+    ) -> Result<Self, MoneyError> {
+        if denom == 0 {
+            return Err(MoneyError::DivisionByZero);
+        }
+        if target_scale > Self::MAX_SCALE {
+            return Err(MoneyError::Overflow);
+        }
+        if self.is_zero() || num == 0 {
+            return Ok(Self::ZERO);
+        }
+        // We want floor(self.mantissa * num * 10^target_scale / (denom * 10^self.scale)) * 10^-target_scale
+        if target_scale >= self.scale {
+            let scale_up = pow10_u128(target_scale - self.scale).ok_or(MoneyError::Overflow)?;
+            let factor = num.checked_mul(scale_up).ok_or(MoneyError::Overflow)?;
+            let (hi, lo) = mul_u128_wide(self.mantissa, factor);
+            let (q, _) = div_u256_by_u128(hi, lo, denom).ok_or(MoneyError::Overflow)?;
+            Self::from_raw(q, target_scale)
+        } else {
+            let scale_down = pow10_u128(self.scale - target_scale).ok_or(MoneyError::Overflow)?;
+            let full_denom = denom.checked_mul(scale_down).ok_or(MoneyError::Overflow)?;
+            let (hi, lo) = mul_u128_wide(self.mantissa, num);
+            let (q, _) = div_u256_by_u128(hi, lo, full_denom).ok_or(MoneyError::Overflow)?;
+            Self::from_raw(q, target_scale)
+        }
+    }
+
     /// Parses a strict non-negative decimal token without floating-point conversion (`REQ-VEN-003`, `REQ-SIM-002`).
     pub fn parse_strict(raw: &str) -> Result<Self, MoneyError> {
-        let _ = raw;
-        todo!("Phase 3: REQ-VEN-003, REQ-SIM-002")
+        if raw.is_empty() || raw.starts_with('.') || raw.ends_with('.') {
+            return Err(MoneyError::InvalidDecimalSyntax);
+        }
+        let mut mantissa: u128 = 0;
+        let mut scale: u32 = 0;
+        let mut seen_dot = false;
+        let mut digit_count: usize = 0;
+
+        for b in raw.bytes() {
+            match b {
+                b'0'..=b'9' => {
+                    digit_count += 1;
+                    let d = u128::from(b - b'0');
+                    if seen_dot {
+                        if d == 0 && mantissa == 0 {
+                            // Leading fractional zeros in 0.000...
+                            scale = scale.checked_add(1).ok_or(MoneyError::Overflow)?;
+                            continue;
+                        }
+                        scale = scale.checked_add(1).ok_or(MoneyError::Overflow)?;
+                    }
+                    mantissa = mantissa
+                        .checked_mul(10)
+                        .and_then(|v| v.checked_add(d))
+                        .ok_or(MoneyError::Overflow)?;
+                }
+                b'.' => {
+                    if seen_dot {
+                        return Err(MoneyError::InvalidDecimalSyntax);
+                    }
+                    seen_dot = true;
+                }
+                _ => return Err(MoneyError::InvalidDecimalSyntax),
+            }
+        }
+        if digit_count == 0 {
+            return Err(MoneyError::InvalidDecimalSyntax);
+        }
+        Self::from_unnormalized(mantissa, scale)
     }
 
     /// Formats a strictly positive value into a canonical venue decimal string (`REQ-VEN-003`).
     pub fn format_positive_wire(self) -> Result<String, MoneyError> {
-        let _ = self;
-        todo!("Phase 3: REQ-VEN-003")
+        if self.is_zero() {
+            return Err(MoneyError::NonPositiveValue);
+        }
+        Ok(self.format_canonical())
+    }
+
+    /// Formats any `FixedDecimal` (including `"0"`) into canonical normalized string form without trailing fractional zeros.
+    pub fn format_canonical(self) -> String {
+        if self.mantissa == 0 {
+            return String::from("0");
+        }
+        if self.scale == 0 {
+            return self.mantissa.to_string();
+        }
+        if let Some(factor) = pow10_u128(self.scale) {
+            let int_part = self.mantissa / factor;
+            let frac_part = self.mantissa % factor;
+            if frac_part == 0 {
+                return int_part.to_string();
+            }
+            let width = self.scale as usize;
+            let raw = format!("{int_part}.{frac_part:0width$}");
+            raw.trim_end_matches('0').to_string()
+        } else {
+            // Unreachable since scale <= 28 <= 38
+            self.mantissa.to_string()
+        }
+    }
+
+    /// Computes exact integer step count `(quotient, has_remainder)` for `self / step`.
+    pub fn step_div_rem(self, step: Self) -> Result<(u128, bool), MoneyError> {
+        if step.is_zero() {
+            return Err(MoneyError::DivisionByZero);
+        }
+        if self.is_zero() {
+            return Ok((0, false));
+        }
+        let common_scale = self.scale.max(step.scale);
+        let val_factor = pow10_u128(common_scale - self.scale).ok_or(MoneyError::Overflow)?;
+        let step_factor = pow10_u128(common_scale - step.scale).ok_or(MoneyError::Overflow)?;
+        let step_scaled = step
+            .mantissa
+            .checked_mul(step_factor)
+            .ok_or(MoneyError::Overflow)?;
+        let (hi, lo) = mul_u128_wide(self.mantissa, val_factor);
+        div_u256_by_u128(hi, lo, step_scaled).ok_or(MoneyError::Overflow)
     }
 
     /// Quantizes `self` to an integer multiple of `step` according to `mode` (`REQ-VEN-003`).
     pub fn quantize(self, step: Self, mode: RoundMode) -> Result<Self, MoneyError> {
-        let _ = (self, step, mode);
-        todo!("Phase 3: REQ-VEN-003")
+        let (mut steps, rem_nonzero) = self.step_div_rem(step)?;
+        if matches!(mode, RoundMode::Up) && rem_nonzero {
+            steps = steps.checked_add(1).ok_or(MoneyError::Overflow)?;
+        }
+        if steps == 0 {
+            return Ok(Self::ZERO);
+        }
+        let quantized_m = steps
+            .checked_mul(step.mantissa)
+            .ok_or(MoneyError::Overflow)?;
+        Self::from_raw(quantized_m, step.scale)
+    }
+}
+
+impl fmt::Display for FixedDecimal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.format_canonical())
     }
 }
 
@@ -240,19 +568,47 @@ impl Price {
         price_step: Self,
         mode: RoundMode,
     ) -> Result<Self, MoneyError> {
-        let _ = (raw_px, price_step, mode);
-        todo!("Phase 3: REQ-STR-008, REQ-VEN-002, REQ-VEN-003")
+        if !raw_px.is_finite() || raw_px <= 0.0 {
+            return Err(MoneyError::NonPositiveValue);
+        }
+        let step_dec = price_step.0;
+        let step_f = step_dec.to_f64();
+        if !step_f.is_finite() || step_f <= 0.0 {
+            return Err(MoneyError::DivisionByZero);
+        }
+        let ratio = raw_px / step_f;
+        let steps_f = match mode {
+            RoundMode::Down => ratio.floor(),
+            RoundMode::Up => ratio.ceil(),
+        };
+        if !steps_f.is_finite() || steps_f >= (u128::MAX as f64) {
+            return Err(MoneyError::Overflow);
+        }
+        if steps_f <= 0.0 {
+            return Err(MoneyError::NonPositiveValue);
+        }
+        let steps = steps_f as u128;
+        let mantissa = steps
+            .checked_mul(step_dec.mantissa())
+            .ok_or(MoneyError::Overflow)?;
+        Self::from_raw(mantissa, step_dec.scale())
     }
 
     /// Parses a strictly positive venue wire or JSON decimal token into `Price` (`REQ-VEN-003`, `REQ-SIM-002`).
     pub fn parse_wire(raw: &str) -> Result<Self, MoneyError> {
-        let _ = raw;
-        todo!("Phase 3: REQ-VEN-003, REQ-SIM-002")
+        let dec = FixedDecimal::parse_strict(raw)?;
+        Self::new(dec)
     }
 
     /// Serializes `self` as a canonical positive decimal string (`REQ-VEN-003`).
     pub fn format_wire(self) -> Result<String, MoneyError> {
         self.0.format_positive_wire()
+    }
+}
+
+impl fmt::Display for Price {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0.format_canonical())
     }
 }
 
@@ -289,31 +645,33 @@ impl BaseQty {
 
     /// Checked addition of two base quantities (`REQ-VEN-003`).
     pub fn checked_add(self, rhs: Self) -> Result<Self, MoneyError> {
-        let _ = (self, rhs);
-        todo!("Phase 3: REQ-VEN-003")
+        self.0.checked_add(rhs.0).map(Self)
     }
 
     /// Checked subtraction of two base quantities (`REQ-VEN-003`).
     pub fn checked_sub(self, rhs: Self) -> Result<Self, MoneyError> {
-        let _ = (self, rhs);
-        todo!("Phase 3: REQ-VEN-003")
+        self.0.checked_sub(rhs.0).map(Self)
     }
 
     /// Floors `self` strictly downward (`RoundMode::Down`) to `base_step` (`REQ-STR-008`, `REQ-VEN-002`).
     pub fn quantize_down(self, base_step: Self) -> Result<Self, MoneyError> {
-        let _ = (self, base_step);
-        todo!("Phase 3: REQ-STR-008, REQ-VEN-002")
+        self.0.quantize(base_step.0, RoundMode::Down).map(Self)
     }
 
     /// Parses a non-negative base balance or order size string (`REQ-VEN-003`).
     pub fn parse_wire(raw: &str) -> Result<Self, MoneyError> {
-        let _ = raw;
-        todo!("Phase 3: REQ-VEN-003")
+        FixedDecimal::parse_strict(raw).map(Self)
     }
 
     /// Formats a strictly positive base order size for venue wire submission (`REQ-VEN-003`).
     pub fn format_wire(self) -> Result<String, MoneyError> {
         self.0.format_positive_wire()
+    }
+}
+
+impl fmt::Display for BaseQty {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0.format_canonical())
     }
 }
 
@@ -350,20 +708,22 @@ impl QuoteAmount {
 
     /// Checked addition of two quote amounts (`REQ-VEN-003`).
     pub fn checked_add(self, rhs: Self) -> Result<Self, MoneyError> {
-        let _ = (self, rhs);
-        todo!("Phase 3: REQ-VEN-003")
+        self.0.checked_add(rhs.0).map(Self)
     }
 
     /// Checked subtraction of two quote amounts (`REQ-VEN-003`).
     pub fn checked_sub(self, rhs: Self) -> Result<Self, MoneyError> {
-        let _ = (self, rhs);
-        todo!("Phase 3: REQ-VEN-003")
+        self.0.checked_sub(rhs.0).map(Self)
+    }
+
+    /// Quantizes `self` to `step` using `mode` (`REQ-VEN-004`).
+    pub fn quantize(self, step: Self, mode: RoundMode) -> Result<Self, MoneyError> {
+        self.0.quantize(step.0, mode).map(Self)
     }
 
     /// Computes exact unrounded quote notional `price * size` (`REQ-VEN-004`, `REQ-STR-008`).
     pub fn raw_notional(price: Price, size: BaseQty) -> Result<Self, MoneyError> {
-        let _ = (price, size);
-        todo!("Phase 3: REQ-VEN-004, REQ-STR-008")
+        price.0.checked_mul(size.0).map(Self)
     }
 
     /// Computes Revolut X settled buy quote debit `CEIL_{quote_settle_step}(price * size)` (`REQ-VEN-004`).
@@ -372,8 +732,11 @@ impl QuoteAmount {
         size: BaseQty,
         quote_settle_step: Self,
     ) -> Result<Self, MoneyError> {
-        let _ = (price, size, quote_settle_step);
-        todo!("Phase 3: REQ-VEN-004")
+        if quote_settle_step.is_zero() {
+            return Err(MoneyError::DivisionByZero);
+        }
+        let notional = Self::raw_notional(price, size)?;
+        notional.quantize(quote_settle_step, RoundMode::Up)
     }
 
     /// Computes Revolut X settled sell quote credit `FLOOR_{quote_settle_step}(price * size)` (`REQ-VEN-004`).
@@ -382,8 +745,11 @@ impl QuoteAmount {
         size: BaseQty,
         quote_settle_step: Self,
     ) -> Result<Self, MoneyError> {
-        let _ = (price, size, quote_settle_step);
-        todo!("Phase 3: REQ-VEN-004")
+        if quote_settle_step.is_zero() {
+            return Err(MoneyError::DivisionByZero);
+        }
+        let notional = Self::raw_notional(price, size)?;
+        notional.quantize(quote_settle_step, RoundMode::Down)
     }
 
     /// Floors `budget` to `quote_settle_step` and converts downward to `base_step`
@@ -394,14 +760,33 @@ impl QuoteAmount {
         base_step: BaseQty,
         quote_settle_step: Self,
     ) -> Result<BaseQty, MoneyError> {
-        let _ = (budget, price, base_step, quote_settle_step);
-        todo!("Phase 3: REQ-VEN-004, REQ-STR-008")
+        if base_step.is_zero() || quote_settle_step.is_zero() || price.0.is_zero() {
+            return Err(MoneyError::DivisionByZero);
+        }
+        let b_settle = budget.quantize(quote_settle_step, RoundMode::Down)?;
+        if b_settle.is_zero() {
+            return Ok(BaseQty::ZERO);
+        }
+        let step_notional = price.0.checked_mul(base_step.0)?;
+        let (steps, _) = b_settle.0.step_div_rem(step_notional)?;
+        if steps == 0 {
+            return Ok(BaseQty::ZERO);
+        }
+        let base_m = steps
+            .checked_mul(base_step.0.mantissa())
+            .ok_or(MoneyError::Overflow)?;
+        BaseQty::from_raw(base_m, base_step.0.scale())
     }
 
     /// Parses a non-negative quote balance string (`REQ-VEN-003`).
     pub fn parse_wire(raw: &str) -> Result<Self, MoneyError> {
-        let _ = raw;
-        todo!("Phase 3: REQ-VEN-003")
+        FixedDecimal::parse_strict(raw).map(Self)
+    }
+}
+
+impl fmt::Display for QuoteAmount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0.format_canonical())
     }
 }
 
@@ -566,5 +951,70 @@ mod tests {
             ),
             Err(MoneyError::InvalidPairRules(_))
         ));
+    }
+
+    #[test]
+    fn fixed_decimal_wire_formatting_and_strict_parsing() {
+        let d = FixedDecimal::parse_strict("0.0000000100").unwrap();
+        assert_eq!(d.mantissa(), 1);
+        assert_eq!(d.scale(), 8);
+        assert_eq!(d.format_positive_wire().unwrap(), "0.00000001");
+
+        let int_d = FixedDecimal::parse_strict("95000.00").unwrap();
+        assert_eq!(int_d.format_positive_wire().unwrap(), "95000");
+
+        let zero = FixedDecimal::parse_strict("0.000").unwrap();
+        assert!(zero.is_zero());
+        assert_eq!(
+            zero.format_positive_wire(),
+            Err(MoneyError::NonPositiveValue)
+        );
+
+        for invalid in [
+            "", ".5", "5.", " 100", "100 ", "+10", "-10", "1e-8", "1.2.3", "abc",
+        ] {
+            assert!(
+                FixedDecimal::parse_strict(invalid).is_err(),
+                "expected `{invalid}` to fail strict parsing"
+            );
+        }
+    }
+
+    #[test]
+    fn asymmetric_settlement_and_capital_safe_buy_alignment_property() {
+        let quote_step = QuoteAmount::parse_wire("0.01").unwrap();
+        let base_step = BaseQty::parse_wire("0.00000001").unwrap();
+
+        // Deterministic PRNG property sweep across 500 price/budget combinations (`REQ-VEN-004`).
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..500 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let px_cents = ((seed >> 16) % 9_000_000) + 100; // 1.00 .. 90001.00
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let budget_millis = ((seed >> 16) % 500_000) + 1; // 0.001 .. 500.000 (sub-cent fractional!)
+
+            let px = Price::from_raw(u128::from(px_cents), 2).unwrap();
+            let budget = QuoteAmount::from_raw(u128::from(budget_millis), 3).unwrap();
+            let b_settle = budget.quantize(quote_step, RoundMode::Down).unwrap();
+
+            let q_buy =
+                QuoteAmount::align_buy_base_down(budget, px, base_step, quote_step).unwrap();
+            let debit = QuoteAmount::settle_buy_ceil(px, q_buy, quote_step).unwrap();
+            let credit = QuoteAmount::settle_sell_floor(px, q_buy, quote_step).unwrap();
+
+            assert!(credit <= debit);
+            assert!(
+                debit <= b_settle,
+                "CEIL debit {debit} exceeded settled budget {b_settle}"
+            );
+            assert!(
+                b_settle <= budget,
+                "settled budget {b_settle} exceeded raw budget {budget}"
+            );
+        }
     }
 }
