@@ -183,17 +183,19 @@ Maintain an $O(1)$ amortized ring queue `window: VecDeque<(TsMs, f64)>` storing 
 The grid comprises `N = 200` fixed log-offset slots $k \in \{0, 1, \dots, 199\}$:
 1. **Slot Log-Offset:**
    $$u_k = (k - 99.5)\Delta, \qquad \Delta = 10^{-4}, \qquad u_0 = -0.00995, \quad u_{199} = +0.00995.$$
-2. **Effective Grid Center & Raw Bar Price:**
-   $$M_t^{\text{eff}} = M_t \cdot \exp(\text{shift}_t), \qquad p_k^{\text{raw}}(t) = M_t^{\text{eff}} \cdot \exp(u_k) = M_t \cdot \exp(\text{shift}_t + u_k),$$
-   where $\text{shift}_t \in \mathbb{R}$ is the cumulative grid log-shift (unbounded).
+2. **Effective Grid Center, Deadband Half-Spacing & Raw Bar Price:**
+   Define the dynamic half-deadband grid spacing $g_t = \max\left(0.0,\; \frac{1}{2}\delta_t - \frac{1}{2}\Delta\right)$ (at startup, $g_0 = \max\left(0.0,\; \frac{1}{2}\delta_0 - \frac{1}{2}\Delta\right)$ with $\delta_0 = \ln(A_0 / B_0)$):
+   $$M_t^{\text{eff}} = M_t \cdot \exp(\text{shift}_t), \qquad p_k^{\text{raw}}(t) = \begin{cases} M_t^{\text{eff}} \cdot \exp(u_k - g_t) & \text{if } \text{slots}[k].\text{side} = \text{Buy}, \\ M_t^{\text{eff}} \cdot \exp(u_k + g_t) & \text{if } \text{slots}[k].\text{side} = \text{Sell}, \end{cases}$$
+   where $\text{shift}_t \in \mathbb{R}$ is the cumulative grid log-shift (unbounded). The log-separation between the nearest raw `Sell` quote and nearest raw `Buy` quote is always $\ge \Delta + 2 g_t = \max(\Delta, \delta_t)$.
 3. **Persistent Slot State:** Each slot $k \in \{0, \dots, 199\}$ holds:
    ```rust
    pub enum BarSide { Buy, Sell }
 
    pub struct GridSlot {
        pub side: BarSide,
-       pub bar_num: BarNum,    // validated in 1..=200
+       pub bar_num: BarNum,              // validated in 1..=200
        pub pending_rearm: bool,
+       pub last_fill_price: Option<Price>,
    }
    ```
    Across all ticks and transitions, $\{ \text{slots}[k].\text{bar\_num} : k \in 0..200 \}$ MUST be a bijection of $\{1, \dots, 200\}$.
@@ -250,25 +252,30 @@ At tick $t$ with valid BBO $(B_t, A_t)$, mid $P_t = (B_t + A_t)/2$, total strate
    - Order price-eligible `Buy` slots by distance $|\ln(p_k^{\text{raw}} / P_t)|$ ascending (nearest to mid $P_t$ first; tie-break by $k$ descending for passive `Buy`). Track remaining allocatable quote balance $Q_{\text{rem}}^{\text{quote}}$ (initialized to total unencumbered strategy quote cash: `free_quote + reserved_quote` of bot buy orders):
      - Let $b_n^{\text{settle}} = \lfloor \min(s_n, Q_{\text{rem}}^{\text{quote}}) / \Delta_q \rfloor \cdot \Delta_q$.
      - Compute $q_{\text{buy}} = \lfloor b_n^{\text{settle}} / (p_k^{\text{snap}} \cdot \Delta_b) \rfloor \cdot \Delta_b$ (`RoundMode::Down` to `pair_rules.base_step`).
+     - **`BarNum(1)` Eligibility Lift:** If $p_k^{\text{snap}} \cdot q_{\text{buy}} < \text{pair\_rules.min\_quote\_size}$ due solely to `base_step` truncation and $s_n \ge \text{pair\_rules.min\_quote\_size}$, lift $q_{\text{buy}} \leftarrow q_{\text{buy}} + \Delta_b$ whenever $p_k^{\text{snap}} \cdot q_{\text{buy}} \ge \text{pair\_rules.min\_quote\_size}$ and $\operatorname{CEIL}_{\Delta_q}(p_k^{\text{snap}} \cdot q_{\text{buy}}) \le \min(Q_{\text{rem}}^{\text{quote}},\; s_n + \Delta_q)$.
      - Verify venue minimums: $q_{\text{buy}} \ge \text{pair\_rules.min\_base\_size}$ AND $p_k^{\text{snap}} \cdot q_{\text{buy}} \ge \text{pair\_rules.min\_quote\_size}$.
-     - If satisfied, emit desired quote `(k, Buy, p_k_snap, q_buy)`, deduct $\operatorname{CEIL}_{\Delta_q}(p_k^{\text{snap}} \cdot q_{\text{buy}}) \le b_n^{\text{settle}}$ from $Q_{\text{rem}}^{\text{quote}}$, and stop once `2` Buy quotes are emitted. If NOT satisfied, mark slot $k$ **ineligible** for tick $t$ with **zero redistribution** of its weight.
+     - If satisfied, emit desired quote `(k, Buy, p_k_snap, q_buy)`, deduct $\operatorname{CEIL}_{\Delta_q}(p_k^{\text{snap}} \cdot q_{\text{buy}}) \le Q_{\text{rem}}^{\text{quote}}$ from $Q_{\text{rem}}^{\text{quote}}$, and stop once `2` Buy quotes are emitted. If NOT satisfied, mark slot $k$ **ineligible** for tick $t$ with **zero redistribution** of its weight.
    - Order price-eligible `Sell` slots by distance $|\ln(p_k^{\text{raw}} / P_t)|$ ascending (nearest to mid $P_t$ first; tie-break by $k$ ascending for passive `Sell`). Track remaining allocatable base balance $Q_{\text{rem}}^{\text{base}}$ (initialized to `free_base + reserved_base` of bot sell orders):
-     - Compute raw target base $q_{\text{raw}} = \lfloor s_n / (p_k^{\text{snap}} \cdot \Delta_b) \rfloor \cdot \Delta_b$ (`RoundMode::Down` to `pair_rules.base_step`) and cap to available inventory $q_{\text{sell}} = \min(q_{\text{raw}},\; \lfloor Q_{\text{rem}}^{\text{base}} / \Delta_b \rfloor \cdot \Delta_b)$.
+     - Compute raw target base $q_{\text{raw}} = \lfloor s_n / (p_k^{\text{snap}} \cdot \Delta_b) \rfloor \cdot \Delta_b$ (`RoundMode::Down` to `pair_rules.base_step`) and cap to available inventory $q_{\text{sell}} = \min(q_{\text{raw}},\; \lfloor Q_{\text{rem}}^{\text{base}} / \Delta_b \rfloor \cdot \Delta_b)$. If $p_k^{\text{snap}} \cdot q_{\text{sell}} < \text{pair\_rules.min\_quote\_size}$ and $s_n \ge \text{pair\_rules.min\_quote\_size}$ and $q_{\text{sell}} + \Delta_b \le \lfloor Q_{\text{rem}}^{\text{base}} / \Delta_b \rfloor \cdot \Delta_b$, lift $q_{\text{sell}} \leftarrow q_{\text{sell}} + \Delta_b$.
      - Verify venue minimums: $q_{\text{sell}} \ge \text{pair\_rules.min\_base\_size}$ AND $p_k^{\text{snap}} \cdot q_{\text{sell}} \ge \text{pair\_rules.min\_quote\_size}$.
      - If satisfied, emit desired quote `(k, Sell, p_k_snap, q_sell)`, deduct $q_{\text{sell}}$ from $Q_{\text{rem}}^{\text{base}}$, and stop once `2` Sell quotes are emitted. If NOT satisfied, mark slot $k$ **ineligible** for tick $t$ with **zero redistribution**.
    - If `0` bars are eligible on a side, emit `0` desired orders on that side.
 
 ### `REQ-STR-009` — Fill Handling, Passive Hysteresis Rearm & Per-Side Pool Reordering
-1. **Same-Node Side Flip & Hysteresis Latch:** When an active order on slot $k$ fills completely:
+1. **Same-Node Side Flip, `last_fill_price` & Hysteresis Latch:** When an active order on slot $k$ fills completely at price $p_{\text{fill}}$:
    - Flip `slots[k].side` in-place (`BarSide::Buy -> BarSide::Sell` or `BarSide::Sell -> BarSide::Buy`),
+   - Record `slots[k].last_fill_price = Some(p_fill)`,
    - Set `slots[k].pending_rearm = true`.
-2. **`pending_rearm` Clearing Condition:** On subsequent valid ticks (evaluated after anchor update and skipped-order grid shift), a slot $k$ with `pending_rearm == true` clears `pending_rearm = false` **if and only if** BOTH conditions hold simultaneously:
+2. **`pending_rearm` Clearing Condition:** On subsequent valid ticks (evaluated after anchor update and skipped-order grid shift), a slot $k$ with `pending_rearm == true` clears `pending_rearm = false` **if and only if** ALL THREE conditions hold simultaneously:
    - **Half-Deadband Log Clearance on Passive Side:**
      - If `slots[k].side == BarSide::Buy`: $\ln(P_t / p_k^{\text{raw}}) \ge \frac{1}{2}\delta_t$ (equivalently $p_k^{\text{raw}} \le P_t \cdot e^{-\frac{1}{2}\delta_t}$),
      - If `slots[k].side == BarSide::Sell`: $\ln(p_k^{\text{raw}} / P_t) \ge \frac{1}{2}\delta_t$ (equivalently $p_k^{\text{raw}} \ge P_t \cdot e^{+\frac{1}{2}\delta_t}$),
    - **`POST_ONLY` Snapped BBO Clearance:**
      - If `slots[k].side == BarSide::Buy`: $0 < p_k^{\text{snap}} < A_t$,
-     - If `slots[k].side == BarSide::Sell`: $p_k^{\text{snap}} > B_t$.
+     - If `slots[k].side == BarSide::Sell`: $p_k^{\text{snap}} > B_t$,
+   - **Non-Losing Fill Clearance:**
+     - If `slots[k].side == BarSide::Buy` and `last_fill_price == Some(p_last)`: $p_k^{\text{snap}} < p_{\text{last}}$,
+     - If `slots[k].side == BarSide::Sell` and `last_fill_price == Some(p_last)`: $p_k^{\text{snap}} > p_{\text{last}}$.
 3. **Per-Side Monotonic Bar-Number Reordering:**
    Immediately after processing all full fills on tick $t$ (when $\ge 1$ fill occurred):
    - Collect all `bar_num` values currently in `{ k : slots[k].side == BarSide::Buy }`, sort the numbers ascending, sort the `Buy` slot indices ascending by `(|\ln(p_k^{\text{raw}} / P_t)|, k)`, and assign the sorted `Buy` bar numbers to the sorted `Buy` slots.
@@ -277,10 +284,10 @@ At tick $t$ with valid BBO $(B_t, A_t)$, mid $P_t = (B_t + A_t)/2$, total strate
 
 ### `REQ-STR-010` — Skipped-Order Grid Shift & Termination Guard
 On each valid tick $t$, **after** updating $(M_t, \delta_t)$ and processing fills on active orders, and **before** evaluating `pending_rearm` clearing and emitting desired quotes:
-1. **Active Order Exclusion:** Let $\mathcal{A}_t \subseteq \{0, \dots, 199\}$ denote the set of slots currently holding an active or pending-reconciliation order on the venue (`|\mathcal{A}_t| <= 4`). Slots in $\mathcal{A}_t$ MUST be excluded from skip detection until filled or canceled.
-2. **Upward Skip Shift (`+1 bp`):** While there exists any non-active `Sell` slot ($k \notin \mathcal{A}_t$, `slots[k].side == BarSide::Sell`) with $p_k^{\text{raw}}(t) < B_t$:
+1. **Active & Pending-Rearm Exclusion:** Let $\mathcal{A}_t \subseteq \{0, \dots, 199\}$ denote the set of slots currently holding an active or pending-reconciliation order on the venue (`|\mathcal{A}_t| <= 4`). Any slot $k$ satisfying $k \in \mathcal{A}_t$ OR `slots[k].pending_rearm == true` MUST be excluded from skip detection until filled/canceled and rearmed.
+2. **Upward Skip Shift (`+1 bp`):** While there exists any eligible non-active, non-rearming `Sell` slot ($k \notin \mathcal{A}_t$, `!slots[k].pending_rearm`, `slots[k].side == BarSide::Sell`) with $p_k^{\text{raw}}(t) < B_t$:
    $$\text{shift}_t \leftarrow \text{shift}_t + \Delta \quad (+10^{-4}).$$
-3. **Downward Skip Shift (`-1 bp`):** While there exists any non-active `Buy` slot ($k \notin \mathcal{A}_t$, `slots[k].side == BarSide::Buy`) with $p_k^{\text{raw}}(t) > A_t$:
+3. **Downward Skip Shift (`-1 bp`):** While there exists any eligible non-active, non-rearming `Buy` slot ($k \notin \mathcal{A}_t$, `!slots[k].pending_rearm`, `slots[k].side == BarSide::Buy`) with $p_k^{\text{raw}}(t) > A_t$:
    $$\text{shift}_t \leftarrow \text{shift}_t - \Delta \quad (-10^{-4}).$$
 4. **Unbounded Total Shift & Non-Oscillation Proof:**
    - Total $\text{shift}_t$ is unbounded so the grid tracks arbitrarily large regime trends without stalling.
@@ -329,12 +336,12 @@ stateDiagram-v2
     PendingReconcile --> IdleSlot: Found filled/canceled or absent after grace
 ```
 
-#### `REQ-EXEC-001` — Non-Blocking Order Diff & Fresh UUID v4 `ClientOrderId`
+#### `REQ-EXEC-001` — Non-Blocking Order Diff, Anti-Churn `PUT`, Orphan Purge & Fresh UUID v4 `ClientOrderId`
 On each live tick, `OrderReconciler` (`src/reconciler/`) diffs the core's desired passive quotes (`<= 2` Buy, `<= 2` Sell) against locally tracked venue orders without blocking the market-data / state-machine loop:
-1. **Idempotent Keep:** If a desired slot $k$ already has a `RestingActive` (or `PendingVisibility`) order with identical `(side, price, base_size)`, emit zero REST calls.
-2. **Cancel Stale:** First schedule `cancel_order(venue_order_id)` (`DELETE /1.0/orders/{id}`) for any tracked active order whose slot $k$ is no longer in the desired top-2 set for its side (freeing reserved balance and open-order budget before new placements). `HTTP 404` on `DELETE` transitions the order to closed -> `Idle` without error halting.
-3. **In-Place Replace (`PUT`):** If a desired slot $k$ already has a `RestingActive` order on the same `side` with zero detected partial fill (`filled_base == 0`) and a changed `price` or `base_size`, issue `replace_order(venue_order_id, ReplaceOrder { client_order_id: ClientOrderId::new(), size: Some(Size::BaseSize(q)), price: Some(p), ..Default::default() })`.
-4. **New Placement (`POST`):** If a desired slot $k$ is `Idle` and total tracked non-idle orders `< 4` (and account active orders `< MAX_TOTAL_ACTIVE_ORDERS = 296`), issue `place_order` on `pair.symbol_dash()` (`REQ-VEN-001`) with a fresh `ClientOrderId::new()`. Never reuse a `ClientOrderId` across any two `POST` or `PUT` calls.
+1. **Idempotent Keep & Anti-Churn `PUT` Threshold:** If a desired slot $k$ already has a `PendingVisibility` order on the same `side`, or a `RestingActive` order on the same `side` with identical `price` and relative size change $|\Delta q| / q_{\text{old}} < 1\%$ (`0.01`), emit zero REST calls.
+2. **Cancel Stale & Periodic Orphan Purge:** First schedule `cancel_order(venue_order_id)` (`DELETE /1.0/orders/{id}`) for any tracked active order whose slot $k$ is no longer in the desired top-2 set for its side (freeing reserved balance and open-order budget before new placements). Additionally, during periodic `QueryActiveOrders` (`5 s`), any active order on `pair.symbol_dash()` whose `venue_order_id` and `client_order_id` are untracked in `ShadowBook` is immediately scheduled for `CancelOrder`. `HTTP 404` on `DELETE` transitions the order to closed -> `Idle` without error halting.
+3. **In-Place Replace (`PUT`):** If a desired slot $k$ already has a `RestingActive` order on the same `side` with zero detected partial fill (`filled_base == 0`) and either changed `price` or $|\Delta q| / q_{\text{old}} \ge 1\%$, issue `replace_order(venue_order_id, ReplaceOrder { client_order_id: ClientOrderId::new(), size: Some(Size::BaseSize(q)), price: Some(p), ..Default::default() })`.
+4. **New Placement (`POST`) & Side-Serialized Quota:** `ShadowOrderState::is_occupying_slot()` returns `true` for `PendingVisibility`, `RestingActive`, `Canceling`, `CancelingForRepost`, and `PendingReconcile`; all non-`Idle` states count toward both the `2` orders/side cap and `MAX_STRATEGY_ACTIVE_ORDERS = 4`. No `PlaceLimit` is emitted on a side while any `CancelingForRepost` on that side has not confirmed closure. Only `Idle` desired slots (with account active orders `< MAX_TOTAL_ACTIVE_ORDERS = 296`) issue `place_order` on `pair.symbol_dash()` (`REQ-VEN-001`) with a fresh `ClientOrderId::new()`. Never reuse a `ClientOrderId` across any two `POST` or `PUT` calls.
 
 #### `REQ-EXEC-002` — Per-Endpoint-Family `9 req/s` Pacer & Non-Blocking `HTTP 429` Backoff
 Partition REST calls into endpoint families (`MarketData`, `OrdersRead`, `OrdersMutate`, `AccountRead`). Maintain per-family logical monotonic timestamps `next_allowed_at`:
