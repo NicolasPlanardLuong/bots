@@ -1,9 +1,10 @@
-# Revolut X Pair-Agnostic Market-Making Bot — V2 Dual Sans-I/O Architecture (`v2-reboot`)
+# Revolut X Pair-Agnostic Market-Making Bot — V2.1 Dual Sans-I/O Architecture (`v2-reboot`)
 
-**Document Status:** V-Cycle Phase 2 System & Interface Architecture  
+**Document Status:** V-Cycle Phase 2 System & Interface Architecture (**v2.1**, aligned with `SPEC.md` v2.1)  
 **Governing Specification:** `SPEC.md` (`REQ-CFG-*`, `REQ-VEN-*`, `REQ-STR-*`, `REQ-SIM-*`, `REQ-EXEC-*`, `REQ-EVAL-*`)  
 **Target Host:** `titan` (`riscv64gc`, 8 cores, no RVV, shared Cargo target `/srv/titan/cargo-shared/target`)  
 **Frozen Boundary:** `crates/revx-client/` and `docs/revx-client.md` (read-only, zero diff)  
+**Audit Baseline:** [`docs/audits/AUDIT_ANOMALIES_V2.md`](docs/audits/AUDIT_ANOMALIES_V2.md) (`AUD-001`..`AUD-014`)
 
 ---
 
@@ -17,8 +18,8 @@
    Consumes logical timestamps (`TsMs`), `DesiredBook`, and pure `VenueEvent`s (`PlaceAccepted`, `ReplaceAccepted`, `ReplaceRejected422`, `OrderNotFound404`, `RateLimited429`, `AmbiguousMutation`, `FatalError`), maintains the local `ShadowBook` (`ShadowOrderState`) and per-family `9 req/s` `FamilyPacer`, and emits pure `VenueCommand`s.
 3. **Thin I/O Shells (`src/main.rs`, `src/sim/`, and `src/live/`):**
    - `src/main.rs` reads CLI arguments, process environment variables (`TARGET_BASE_CURRENCY`, `TARGET_FIAT_CURRENCY`), and optional `.env` file contents, delegating pure `.env` parsing and `TradingPair` validation to `src/config.rs` (`REQ-CFG-005..006`).
-   - `src/sim/` drives `StrategyEngine` (`src/core/engine.rs`) synchronously over `market_data_v1` JSONL files (verifying `symbol == pair.symbol_dash()`) under `StrictCross` fill rules (`REQ-SIM-001..003`, `REQ-EVAL-001..003`).
-   - `src/live/` drives the **exact same** `StrategyEngine` (`REQ-SIM-001`) paired with `OrderReconciler` (`src/reconciler/`) over the `VenuePort` trait implemented by `RevxVenueAdapter` around `revx_client::Client` (`REQ-VEN-001..007`, `REQ-EXEC-001..005`).
+   - `src/sim/` drives `StrategyEngine` (`src/core/engine.rs`) synchronously over `market_data_v1` JSONL files (verifying `symbol == pair.symbol_dash()`) under baseline `StrictCross` fill rules, AND supports a **realistic reconciler-in-the-loop** replay mode wiring `StrategyEngine` through `OrderReconciler` (`src/reconciler/`) over a simulated asynchronous venue harness (`REQ-SIM-001..003`, `REQ-EVAL-001..003`).
+   - `src/live/` drives the **exact same** `StrategyEngine` (`REQ-SIM-001`) paired with `OrderReconciler` (`src/reconciler/`) over the `VenuePort` trait implemented by `RevxVenueAdapter` around `revx_client::Client`, enforcing post-`await` `TsMs` sampling and exact Layer 2 epoch balance accounting (`REQ-VEN-001..007`, `REQ-EXEC-001..005`).
 
 ---
 
@@ -49,6 +50,7 @@ flowchart TD
     MAIN --> SIM
     MAIN --> LIVE
     SIM --> CORE
+    SIM --> RECON
     SIM --> CFG
     SIM --> DOM
     LIVE --> CORE
@@ -71,7 +73,7 @@ flowchart TD
 | `src/config.rs` | `crate::domain` | `std` only | Zero `std::fs`, `std::env`, `revx_client`, `tokio`, `std::net`, `Instant`, `SystemTime`, runtime strategy overrides (`REQ-CFG-006`) |
 | `src/core/` | `crate::domain`, `crate::config` | `std` only | Zero `reconciler`, `sim`, `live`, `revx_client`, `tokio`, `std::net`, `std::fs`, `std::env`, `Instant`, `SystemTime` |
 | `src/reconciler/` | `crate::domain`, `crate::config` | `std` only | Zero `core`, `sim`, `live`, `revx_client`, `tokio`, `std::net`, `std::fs`, `std::env`, `Instant`, `SystemTime` |
-| `src/sim/` | `crate::domain`, `crate::config`, `crate::core` | `std` only | Zero `live`, `reconciler`, `revx_client`, `tokio`, `std::net`, hardcoded currencies |
+| `src/sim/` | `crate::domain`, `crate::config`, `crate::core`, `crate::reconciler` | `std` only | Zero `live`, `revx_client`, `tokio`, `std::net`, `SystemTime`, `Instant`, hardcoded currencies |
 | `src/live/` | `crate::domain`, `crate::config`, `crate::core`, `crate::reconciler` | `std`, `revx_client` | Zero mutation of strategy parameters, hardcoded currencies, or bypass of `OrderReconciler` / `FamilyPacer` |
 
 ---
@@ -97,7 +99,7 @@ All core invariants from `SPEC.md` §1.2 are encoded into private-field Rust typ
 | `GridSlots` | `core::grid` | Private `[GridSlot; 200]` array whose constructor verifies an exact bijection of `BarNum` onto `1..=200` ($\sum n_k = 20\,100$) and whose mutators permute only within-bijection. | `REQ-CFG-002`, `REQ-STR-004`, `REQ-STR-009` |
 | `QuoteIntent` | `domain::types` | Passive order specification `{ slot: SlotIdx, bar_num: BarNum, side: BarSide, price: Price, base_size: BaseQty }`. | `REQ-VEN-001`, `REQ-STR-008` |
 | `DesiredBook` | `domain::types` | Fixed-size arrays `{ buys: [Option<QuoteIntent>; 2], sells: [Option<QuoteIntent>; 2] }` (zero heap `Vec`, impossible to emit `> 2` orders/side). | `REQ-CFG-001`, `REQ-STR-008` |
-| `ShadowOrderState` | `reconciler::shadow` | Explicit lifecycle enum (`Idle`, `PendingVisibility`, `RestingActive`, `Canceling`, `CancelingForRepost`, `PendingReconcile`). | `REQ-VEN-007`, `REQ-EXEC-003..005` |
+| `ShadowOrderState` | `reconciler::shadow` | Explicit lifecycle enum (`Idle`, `PendingVisibility`, `RestingActive`, `Canceling`, `CancelingForRepost`, `PendingReconcile`) with `1_500 ms` / `2_000 ms` post-`await` graces, `404` cancel fill-verify, and `429`/`Transient` recovery. | `REQ-VEN-007`, `REQ-EXEC-001..005` |
 | `VenueCommand` | `domain::types` | Pure outbound command union (`PlaceLimit`, `ReplaceLimit`, `CancelOrder`, `CancelAllOrders`, `QueryOrder`, `QueryActiveOrders`, `QueryHistoricalOrders`, `QueryBalances`). | `REQ-VEN-001`, `REQ-EXEC-001..005` |
 | `VenueEvent` | `domain::types` | Pure inbound venue outcome union translating HTTP receipts, `404`s, `422`s, `429`s, `502..=504` ambiguous mutations, and fatal errors into deterministic inputs. | `REQ-VEN-006..007`, `REQ-EXEC-001..005` |
 | `EngineError` | `core::engine` | Typed strategy/math error enum (zero panicking `.unwrap()` / `.expect()`). | `REQ-STR-001..010` |
@@ -135,47 +137,78 @@ sequenceDiagram
     Driver->>Engine: step(TickStepInput { raw_ts, raw_bid, raw_ask, confirmed_fills, active_mask, balances })
     Engine->>Engine: 1. Validate 0 < B_t < A_t (REQ-STR-001; skip if degenerate)
     Engine->>Ind: 2. Update 60s deadband delta_t & frozen/decaying 24h EMA M_t (REQ-STR-002, REQ-STR-003)
-    Engine->>Grid: 3. Flip filled slots, latch pending_rearm=true, re-sort Buy/Sell pools (REQ-STR-009)
-    Engine->>Grid: 4. compute_skip_shift excluding active_mask (+/- 1 bp, non-contiguous guard) (REQ-STR-010)
-    Engine->>Grid: 5. Clear pending_rearm where ln clearance >= 0.5*delta_t AND BBO passive (REQ-STR-009)
-    Engine->>Grid: 6. select_desired_book: s_n sizing, quote_settle_step buy align, top-2/side (REQ-STR-008, REQ-VEN-004)
+    Engine->>Grid: 3. Flip filled slots, record last_fill_price, latch pending_rearm=true (REQ-STR-009)
+    Engine->>Grid: 4. compute_skip_shift (150bps stall escape) then re-sort pools & sync bar weights (REQ-STR-010, REQ-STR-008)
+    Engine->>Grid: 5. Clear pending_rearm: 0.5*delta_t AND BBO passive AND 150bps-bounded last_fill_price (REQ-STR-009)
+    Engine->>Grid: 6. select_desired_book: Delta_eff, skew_t, ordinal non-contig bounds, 1.05 floor, top-2 (REQ-STR-004, REQ-STR-008, REQ-VEN-004)
     Engine-->>Driver: TickStepOutput { desired_book: DesiredBook([Option<QuoteIntent>; 2] x 2), ... }
 ```
 
-- **Degenerate / Non-Monotonic Protection (`REQ-STR-001`):** Missing sides, non-positive prices, or $A_t \le B_t$ short-circuit at Step 1 returning `tick_accepted = false` with zero mutations. Timestamps with $\Delta t_{\text{ms}} \le 0$ freeze $\alpha = 0$ and leave `DeadbandWindow` untouched.
-- **Skipped-Order Shift (`REQ-STR-010`):** Slots flagged in `active_mask` (`ShadowOrderState::is_occupying_slot()` in live; resting virtual orders in sim) or having `pending_rearm == true` are excluded. Grid raw prices include the dynamic half-deadband spacing $g_t = \max(0.0, \frac{1}{2}\delta_t - \frac{1}{2}\Delta)$ (`Buy`: $u_k - g_t$; `Sell`: $u_k + g_t$). Non-active, non-rearming `Sell` bars with $p_k^{\text{raw}} < B_t$ shift $\text{shift}_t \mathrel{+}= \Delta$; non-active, non-rearming `Buy` bars with $p_k^{\text{raw}} > A_t$ shift $\text{shift}_t \mathrel{-}= \Delta$, guarded against live-lag non-contiguity conflicts and capped at `MAX_SKIP_SHIFT_STEPS_PER_TICK = 10_000`.
-- **Capital-Safe Top-2 Emission (`REQ-STR-008`, `REQ-VEN-004`):** Candidate passive bars (`!pending_rearm`, `Buy` snapped `Down` to `pair_rules.price_step` $< A_t$, `Sell` snapped `Up` to `pair_rules.price_step` $> B_t$) are ordered nearest-to-$P_t$ first. Buy budgets $b_n = \min(s_n, Q_{\text{rem}}^{\text{quote}})$ (with $s_n = \max(\text{pair\_rules.min\_quote\_size}, n \cdot c_t / 20\,100)$) are floored to `pair_rules.quote_settle_step` ($b_n^{\text{settle}}$) before flooring base size to `pair_rules.base_step`, with `+1 base_step` eligibility lift if `base_step` truncation on $s_n \ge \text{min\_quote\_size}$ caused $p \cdot q < \text{min\_quote\_size}$ and available balance covers it, guaranteeing zero overdraft (`free_quote >= 0`). Any bar failing `pair_rules.min_base_size` or `pair_rules.min_quote_size` is skipped with zero redistribution.
+- **Degenerate / Non-Monotonic Protection (`REQ-STR-001`):** Missing sides, non-positive prices, or $A_t \le B_t$ short-circuit at Step 1 returning `tick_accepted = false` with zero mutations. Timestamps with $\Delta t_{\text{ms}} \le 0$ freeze $\alpha = 0$ and leave `DeadbandWindow` untouched. Re-evaluating pending fills without a fresh book tick MUST NOT push stale `last_book_tick` spreads into `DeadbandWindow` (`AUD-011`).
+- **Adaptive Grid Step, Continuous Skew & Non-Contiguous Resilience (`REQ-STR-004`, `AUD-008`, `AUD-010`):** Effective log-step is $\Delta_{\text{eff}}(t) = \max(\Delta, 0.25 \cdot \delta_t)$ (`[HYPOTHESE]`) and effective center applies continuous bounded inventory skew $M_t^{\text{eff}} = M_t \exp(\text{shift}_t - 0.0040(f_{\text{base}}(t) - 0.5))$ (`±20 bps` max `[HYPOTHESE]`). When contiguous (`all Buy k < all Sell k`), raw prices use $u_k^{\text{eff}}(t) \mp g_t$ with $g_t = \max(0.0, \frac{1}{2}\delta_t - \frac{1}{2}\Delta_{\text{eff}}(t))$. Whenever $\exists\, k_b > k_s$, per-side ordinal ranks strictly bound `Buy` below $\min(B_t, P_t e^{-\frac{1}{2}\delta_t})$ and `Sell` above $\max(A_t, P_t e^{+\frac{1}{2}\delta_t})$, prohibiting inside-spread placement and self-crossing.
+- **Deadlock-Free Skipped-Order Shift (`REQ-STR-010`, `AUD-001`):** Slots flagged in `active_mask` (`ShadowOrderState::is_occupying_slot()` in live; resting virtual orders in sim) are excluded. `pending_rearm` slots are excluded EXCEPT when a side has non-empty allocatable inventory ($\ge$ minimum valid order notional) and zero non-rearming slots (or lags `> 150 bps` behind mid `MAX_REARM_STALL_BPS` `[HYPOTHESE]`): in that regime, skip-shift unlocks to track $P_t$ within `150 bps`, bounded by `MAX_SKIP_SHIFT_STEPS_PER_TICK = 10_000`.
+- **Capital-Safe Top-2 Emission & Periodic Weight Sync (`REQ-STR-008`, `REQ-VEN-004`, `AUD-009`):** Candidate passive bars (`!pending_rearm`, `Buy` snapped `Down` to `pair_rules.price_step` $< A_t$, `Sell` snapped `Up` to `pair_rules.price_step` $> B_t$) are ordered nearest-to-$P_t$ first. Target bar notional uses the head safety floor $s_n = \max(\operatorname{ceil\_step}_{\Delta_q}(1.05 \cdot \text{min\_quote\_size}), \lfloor n \cdot c_t / 20\,100 \rfloor)$ `[HYPOTHESE]` before `quote_settle_step` and `base_step` alignment (`+1 base_step` eligibility lift preserved). `StrategyEngine` periodically reconciles `bar_num` weights against actual inventory fraction $f_{\text{base}}(t)$ onto `{1..=200}` without disturbing active orders.
 
-### 4.3 Flow (c): Fill Flip & Within-Side Monotonic Pool Reorder (`REQ-STR-009`, `REQ-VEN-004`)
+### 4.3 Flow (c): Fill Flip, Post-Shift Pool Reorder & Bounded Rearm (`REQ-STR-009`, `REQ-VEN-004`)
 
 1. **Settlement:** Confirmed full fills debit $\operatorname{CEIL}_{\Delta_q}(p \cdot q)$ quote balance (on `Buy`) or credit $\operatorname{FLOOR}_{\Delta_q}(p \cdot q)$ quote balance (on `Sell`) at `0%` maker fee (`REQ-VEN-004`, $\Delta_q = \text{pair\_rules.quote\_settle\_step}$).
 2. **In-Place Flip, `last_fill_price` & Hysteresis Latch:** For each filled `SlotIdx(k)`, `GridSlots` flips `slots[k].side` (`Buy <-> Sell`) on the same node $k$, stores `last_fill_price = Some(fill.price)`, and sets `slots[k].pending_rearm = true`, moving `slots[k].bar_num` from the filled side's pool to the opposite side's pool.
-3. **Within-Side Pool Re-Sort:** When $\ge 1$ fill occurs on tick $t$, `GridSlots::apply_fills_and_reorder` collects all `BarNum`s currently on `Buy` slots, sorts them ascending, and assigns them to `Buy` slots ordered ascending by `(|\ln(p_k^{\text{raw}} / P_t)|, k)`; it repeats the identical procedure independently for `Sell` slots. Thus the global `{1..=200}` bijection ($\sum n_k = 20\,100$) and exact post-flip `Buy` and `Sell` pool sums are conserved while restoring monotonic bar size increasing away from mid $P_t$.
-4. **Hysteresis Rearm Clearing:** On subsequent ticks (Step 5), `pending_rearm` clears to `false` only once $P_t$ retreats by at least $\frac{1}{2}\delta_t$ in log-space onto the passive side ($p_k^{\text{raw}} \le P_t e^{-\frac{1}{2}\delta_t}$ and $p_k^{\text{snap}} < A_t$ and $p_k^{\text{snap}} < p_{\text{last}}$ for `Buy`; $p_k^{\text{raw}} \ge P_t e^{+\frac{1}{2}\delta_t}$ and $p_k^{\text{snap}} > B_t$ and $p_k^{\text{snap}} > p_{\text{last}}$ for `Sell`).
+3. **Post-Shift Within-Side Pool Re-Sort (`AUD-013`):** After Step 4 (`compute_skip_shift`), when $\ge 1$ fill occurred on tick $t$ (using post-shift $M_t^{\text{eff}}$), `GridSlots::apply_fills_and_reorder` collects all `BarNum`s currently on `Buy` slots, sorts them ascending, and assigns them to `Buy` slots ordered ascending by `(|\ln(p_k^{\text{raw}} / P_t)|, k)`; it repeats the identical procedure independently for `Sell` slots. Thus the global `{1..=200}` bijection ($\sum n_k = 20\,100$) and exact post-flip `Buy` and `Sell` pool sums are conserved while restoring monotonic bar size increasing away from mid $P_t$.
+4. **Bounded Hysteresis Rearm Clearing (`AUD-001`):** On subsequent ticks (Step 5), `pending_rearm` clears to `false` only once $P_t$ satisfies half-deadband log clearance ($p_k^{\text{raw}} \le P_t e^{-\frac{1}{2}\delta_t}$ for `Buy`, $\ge P_t e^{+\frac{1}{2}\delta_t}$ for `Sell`), `POST_ONLY` BBO clearance ($p_k^{\text{snap}} < A_t$ / $> B_t$), AND `last_fill_price` clearance ($p_k^{\text{snap}} < p_{\text{last}}$ / $> p_{\text{last}}$) — **unless** overridden by the `MAX_REARM_STALL_BPS = 150.0` `[HYPOTHESE]` deadlock guard when a non-empty inventory side would otherwise stall `> 150 bps` behind mid.
 
-### 4.4 Flow (d): Non-Blocking Live Reconciliation (`REQ-VEN-001`, `REQ-VEN-005..007`, `REQ-EXEC-001..005`)
+### 4.4 Flow (d): Non-Blocking Live Reconciliation & Layer 2 Balance Accounting (`REQ-VEN-001`, `REQ-VEN-005..007`, `REQ-EXEC-001..005`)
 
-1. **Diff Ordering (`reconciler::diff::compute_reconcile_diff`):**
-   - **Keep & Anti-Churn `PUT`:** `PendingVisibility` on same side, or `RestingActive` matching desired `side`, `price`, and $|\Delta q| / q_{\text{old}} < 1\%$ emits `0` commands.
-   - **Cancel First & Periodic Orphan Purge:** Undesired active slots transition to `Canceling` and emit `VenueCommand::CancelOrder` first to release reserved funds and keep active orders `<= 2`/side (`<= 4` total, `< 296` account). Periodic `5 s` `QueryActiveOrders` scans cancel any untracked active order on `pair.symbol_dash()`.
-   - **Replace (`PUT`) & New-ID Remap (`REQ-VEN-007`, `REQ-EXEC-001`, `REQ-EXEC-003`):** Desired `RestingActive` slot with `filled_base == 0` and changed `price` or $\ge 1\%$ size change emits `VenueCommand::ReplaceLimit` with a fresh UUID v4 `ClientCid`. On `VenueEvent::ReplaceAccepted`, `ShadowBook` overwrites `venue_order_id` with `new_venue_order_id`, updates `client_order_id`, and enters `PendingVisibility { mutated_at: now }`.
-   - **Place (`POST`) & Side-Serialized Quota:** Desired `Idle` slot (when per-side non-`Idle` count `< 2`, no `CancelingForRepost` active on that side, total tracked non-idle `< 4`, and account active `< 296`) emits `VenueCommand::PlaceLimit` with a fresh UUID v4 `ClientCid`, translated by `RevxVenueAdapter` into `PlaceOrder` on `pair.symbol_dash()` with `OrderConfig::Limit`, `TimeInForce::Gtc`, and `execution_instructions: Some(vec!["POST_ONLY".into()])` (`REQ-VEN-001`).
-2. **`HTTP 422` Partial-Fill / Cross Fallback (`REQ-VEN-007`, `REQ-EXEC-003`):**
-   - If `PUT /1.0/orders/{id}` returns `HTTP 422` (`VenueEvent::ReplaceRejected422`), `OrderReconciler` transitions the slot to `ShadowOrderState::CancelingForRepost`, queues `VenueCommand::CancelOrder` + `QueryOrder` / `QueryBalances` to reconcile any partial or full fill delta without blocking, and re-evaluates `DesiredBook` on the next tick.
-3. **`HTTP 429` Per-Family Pacing & Backoff (`REQ-VEN-006`, `REQ-EXEC-002`):**
-   - `FamilyPacer` enforces `9 req/s` (`112 ms` minimum interval) independently across `MarketData`, `OrdersRead`, `OrdersMutate`, and `AccountRead`. On `VenueEvent::RateLimited429 { family, retry_after_ms, at }`, `FamilyPacer` advances `next_allowed_at[family] = at + retry_after_ms.unwrap_or(250)` (milliseconds) without sleeping on the event loop.
-4. **`600 ms` Post-Mutation Visibility Grace (`REQ-VEN-007`, `REQ-EXEC-004`):**
-   - While `now.signed_delta_ms(mutated_at) < 600`, `ShadowBook` retains newly placed or `PUT`-replaced orders in `ShadowOrderState::PendingVisibility`; a transient `VenueEvent::OrderNotFound404` or omission from `ActiveOrdersReport` within this `600 ms` window is ignored rather than treated as closed.
-5. **`AmbiguousExecution` & `Fatal` Kill-Switch (`REQ-EXEC-005`):**
-   - `HTTP 502..=504`, mid-flight timeouts, and response decode failures emit `VenueEvent::AmbiguousMutation`, latching the slot into `ShadowOrderState::PendingReconcile` until `QueryActiveOrders` + `QueryHistoricalOrders` resolve whether `client_order_id` landed.
-   - `ErrorKind::Fatal` (`HTTP 3xx`, `401`, `403`, `405`, `410`, bad key/clock) emits `VenueEvent::FatalError`, halting new quotes immediately and triggering `VenueCommand::CancelAllOrders`.
+#### `ShadowOrderState` v2.1 Lifecycle Transitions
 
-### 4.5 Flow (e): Offline `StrictCross` Replay vs. 50/50 Static Benchmark (`REQ-SIM-001..003`, `REQ-EVAL-001..003`)
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> PendingVisibility: PlaceAccepted [mutated_at = now_post_await]
+    Idle --> PendingReconcile: AmbiguousMutation / Transient(408,500) [reconcile_since = now_post_await]
+    Idle --> Idle: RateLimited429 on PlaceLimit [FamilyPacer backoff]
+    PendingVisibility --> RestingActive: ActiveOrdersReport / OrderFound(vid|cid)
+    PendingVisibility --> PendingReconcile: 404 / Absent & elapsed >= 1500ms [reconcile_since = now_post_await]
+    RestingActive --> PendingVisibility: ReplaceAccepted(new_vid) [dwell >= 2000ms & diff >= 2 ticks & 1bp]
+    RestingActive --> CancelingForRepost: ReplaceRejected422
+    RestingActive --> Canceling: Desired quote removed / out of top-2
+    RestingActive --> PendingReconcile: ReplaceLimit Ambiguous/Transient
+    RestingActive --> RestingActive: ReplaceLimit RateLimited429
+    Canceling --> Idle: CancelAccepted(from_404=false) [HTTP 200]
+    CancelingForRepost --> Idle: CancelAccepted(from_404=false) [HTTP 200]
+    Canceling --> PendingReconcile: CancelAccepted(from_404=true) -> QueryOrder + QueryBalances
+    CancelingForRepost --> PendingReconcile: CancelAccepted(from_404=true) -> QueryOrder + QueryBalances
+    Canceling --> RestingActive: CancelOrder 429/Transient [re-arm cancel retry]
+    CancelingForRepost --> CancelingForRepost: CancelOrder 429/Transient [re-arm cancel retry]
+    PendingReconcile --> RestingActive: Identity match (vid|cid) active
+    PendingReconcile --> Idle: Closed/filled verified OR absent >= 2000ms post-await
+```
+
+1. **Diff Ordering, Price Hysteresis & Dwell (`reconciler::diff::compute_reconcile_diff`, `AUD-004`):**
+   - **Keep, Dwell & Anti-Churn `PUT`:** `PendingVisibility` on same side emits `0` commands. `RestingActive` matching desired `side` and `filled_base == 0` emits `0` commands unless either (a) resting price risks crossing the BBO ($p_{\text{order}} \ge A_t$ Buy, $\le B_t$ Sell), OR (b) `now_post_await - mutated_at >= MIN_QUOTE_DWELL_MS` (`2_000 ms` `[HYPOTHESE]`) **AND** either $|\Delta q|/q_{\text{old}} \ge 1\%$ or price changed by **both** $\ge 2$ `price_step` ticks (`MIN_REPLACE_PRICE_DIFF_TICKS`) **AND** $\ge 1.0\text{ bps}$ (`MIN_REPLACE_PRICE_DIFF_BPS` `[HYPOTHESE]`).
+   - **Cancel First & Periodic Orphan Purge:** Undesired active slots transition to `Canceling` and emit `VenueCommand::CancelOrder` first. Periodic `5 s` `QueryActiveOrders` scans cancel untracked active orders on `pair.symbol_dash()` outside the `1_500 ms` visibility grace of recently mutated orders.
+   - **Replace (`PUT`) & New-ID Remap (`REQ-VEN-007`, `REQ-EXEC-001`, `REQ-EXEC-003`):** Eligible `RestingActive` slot emits `VenueCommand::ReplaceLimit` with a fresh UUID v4 `ClientCid`; on `ReplaceAccepted`, `ShadowBook` overwrites `venue_order_id`, `client_order_id`, and `mutated_at = now_post_await`, entering `PendingVisibility`.
+   - **Place (`POST`) & Side-Serialized Quota:** Desired `Idle` slot (`< 2` non-`Idle`/side, zero `CancelingForRepost` on that side, `< 4` tracked non-idle, `< 296` account active) emits `VenueCommand::PlaceLimit` with fresh UUID v4 `ClientCid` (`OrderConfig::Limit`, `TimeInForce::Gtc`, `POST_ONLY`, `pair.symbol_dash()`).
+2. **`HTTP 422` Fallback & Mandatory `HTTP 404` Cancel Fill-Verification (`AUD-002`, `REQ-EXEC-003`):**
+   - `HTTP 422` on `PUT` (`ReplaceRejected422`) transitions the slot to `CancelingForRepost` and schedules `CancelOrder`.
+   - Any `CancelAccepted` originating from `HTTP 404` on `DELETE` (for **both** `Canceling` AND `CancelingForRepost`) transitions through `PendingReconcile` and emits mandatory `QueryOrder(venue_order_id)` + `QueryBalances` before returning to `Idle`, ensuring fills racing ahead of `DELETE 404` are emitted as `ConfirmedFill` (`AUD-002`).
+3. **Strict Identity Match in `OrderFound` (`AUD-003`):**
+   - `ShadowBook` handles `VenueEvent::OrderFound` strictly by matching `(snapshot.venue_order_id == tracked_vid) || (snapshot.client_order_id == tracked_cid)` on the slot's current `ShadowOrderState`, NEVER overwriting a reused slot via `(*slot)` index alone.
+4. **Decoupled Per-Family Pacing & `OrdersMutate` `429`/`Transient` Recovery (`AUD-005`, `AUD-011`, `AUD-012`, `REQ-EXEC-002`):**
+   - `FamilyPacer` enforces `9 req/s` (`112 ms` min spacing) independently across `MarketData`, `OrdersRead`, `OrdersMutate`, and `AccountRead`, with strictly decoupled retry-backoff counters.
+   - On `RateLimited429` or `Transient` (`HTTP 408`, `500`) for `OrdersMutate`: `CancelOrder` reverts/re-arms retry (never deadlocking `Canceling` / `CancelingForRepost`), `PlaceLimit` `429` resets immediately to `Idle`, `PlaceLimit` `Transient` enters `PendingReconcile(cid)` (never `Idle`), and `ReplaceLimit` returns to `RestingActive` (`429`) or `PendingReconcile(cid)` (`Transient`). `shutdown_kill_switch` fallback `CancelOrder` calls are paced at `>= 112 ms`.
+5. **Post-`await` Grace Windows & `Fatal` Kill-Switch (`AUD-007`, `AUD-011`, `REQ-EXEC-004..005`):**
+   - All `VenueEvent` timestamps `now_post_await` are sampled **after** each HTTP `await` resolves (`PendingVisibility` grace = `VISIBILITY_GRACE_MS = 1_500 ms`; `PendingReconcile` grace = `PENDING_RECONCILE_GRACE_MS = 2_000 ms` measured from `PendingReconcile` entry `[HYPOTHESE]`).
+   - `ErrorKind::Fatal` halts new quotes immediately and triggers `CancelAllOrders` + paced fallback.
+6. **Exact Layer 2 Allocatable Balance Accounting (`src/live/runner.rs`, `AUD-006`):**
+   - `LiveRunner` tracks an authoritative epoch-indexed `BalanceSnapshot` (`epoch_free_quote`, `epoch_reserved_quote`, `epoch_free_base`, `epoch_reserved_base` refreshed on `QueryBalances`) plus exact Layer 2 shadow deltas committed since that epoch (`local_reserved_delta` from accepted `POST`/`PUT` and confirmed `DELETE 200` releases, plus `CEIL`/`FLOOR` `settle_local_fill` adjustments).
+   - `strategy_allocatable_balances()` computes `free + bot_reserved` strictly from reconciled epoch consistency: `bot_res` is NEVER blindly added on top of `latest_balances.free_*` when `latest_balances.reserved_* == 0` (eliminating double-counting), and confirmed `CancelAccepted` (`200`) / verified closures release the exact order reserve back into allocatable `free_*` immediately without waiting for the next `QueryBalances` poll. Partial fills and `404` cancel verifications force an authoritative `QueryBalances` epoch re-anchor.
+
+### 4.5 Flow (e): Offline Dual-Mode Replay (`StrictCross` & Reconciler-in-the-Loop) vs. 50/50 Benchmark (`REQ-SIM-001..003`, `REQ-EVAL-001..003`)
 
 1. **Manifest, Symbol Match & Raw Decimal Ingestion (`sim::reader`):** Validates `market_data/MANIFEST.json` (`schema == "market_data_v1"`, per-file SHA-256, `tick_count`, and `symbol == pair.symbol_dash()`), streaming ordered ticks from the indexed `.jsonl` files, rejecting mismatched symbols with `SimError::SymbolMismatch`, and parsing raw JSON number lexemes (`best_bid`, `best_ask`) directly into `Price` without binary `f64` round-trip drift (`REQ-SIM-002`).
-2. **Next-Tick `StrictCross` Matching (`sim::exchange::SimExchange`):** Resting orders placed/updated at tick $t - 1$ match at tick $t$ **iff** $A_t < p_{\text{buy}}$ (for `Buy`) or $B_t > p_{\text{sell}}$ (for `Sell`) in price-priority order at maker price $p_{\text{order}}$, settling `CEIL` (`pair_rules.quote_settle_step`) on buys and `FLOOR` (`pair_rules.quote_settle_step`) on sells (`REQ-SIM-003`, `REQ-EVAL-001`, `REQ-VEN-004`).
-3. **Unified `StrategyEngine` Call (`REQ-SIM-001`):** Feeds `ConfirmedFill`s, virtual `BalanceSnapshot`, and `SimExchange::active_slot_mask()` into `StrategyEngine::step(...)`, then applies the returned `DesiredBook` back to `SimExchange` for tick $t + 1$.
-4. **50/50 Benchmark & Invariant Audit (`sim::metrics`):** Tracks $V_t^{\text{strat}} = Q_t^{\text{quote}} + Q_t^{\text{base}} \cdot P_t$ against $V_t^{\text{bench}} = \frac{1}{2}c_0 + \frac{c_0}{2P_0}P_t$ (`REQ-EVAL-002`), computing excess return $R_{\text{excess}}$ and relative max drawdown ($\Delta\text{MDD}$, $\text{MDD}_{\text{ratio}}$) while asserting bijection conservation (`sum == 20_100`), `<= 2` orders/side, non-negative `free_quote`/`free_base` balances, and `POST_ONLY` BBO bounds on 100% of ticks (`REQ-EVAL-003`).
+2. **Mode 1 — Baseline Next-Tick `StrictCross` (`sim::exchange::SimExchange`):** Resting orders placed/updated at tick $t - 1$ match at tick $t$ **iff** $A_t < p_{\text{buy}}$ (for `Buy`) or $B_t > p_{\text{sell}}$ (for `Sell`) in price-priority order at maker price $p_{\text{order}}$, settling `CEIL` (`pair_rules.quote_settle_step`) on buys and `FLOOR` (`pair_rules.quote_settle_step`) on sells (`REQ-SIM-003`, `REQ-EVAL-001`, `REQ-VEN-004`).
+3. **Mode 2 — Realistic Reconciler-in-the-Loop (`src/sim/` + `src/reconciler/`):** Wires `StrategyEngine` through the exact `OrderReconciler` (`compute_reconcile_diff`, `ShadowBook`, `FamilyPacer`) against a deterministic simulated asynchronous venue (`SimVenueHarness`) modeling configurable REST indexing visibility lag (`200..1_500 ms`), `PUT` new-ID remapping, partial fills (`HTTP 422` -> `CancelingForRepost`), `HTTP 404` cancel-vs-fill races, `HTTP 429`/`5xx` mutation faults, and periodic `5 s` `QueryActiveOrders` orphan scans — closing the `src/reconciler/` simulation blind spot (`AUD-002`..`AUD-007`).
+4. **Unified `StrategyEngine` Call & 50/50 Benchmark Audit (`sim::metrics`):** Both modes feed `ConfirmedFill`s, `BalanceSnapshot`, and active slot masks into `StrategyEngine::step(...)`, tracking $V_t^{\text{strat}} = Q_t^{\text{quote}} + Q_t^{\text{base}} \cdot P_t$ against $V_t^{\text{bench}} = \frac{1}{2}c_0 + \frac{c_0}{2P_0}P_t$ (`REQ-EVAL-002`), computing $R_{\text{excess}}$ and ($\Delta\text{MDD}$, $\text{MDD}_{\text{ratio}}$) while asserting bijection conservation (`sum == 20_100`), `<= 2` orders/side, non-negative `free_quote`/`free_base`, and `POST_ONLY` BBO bounds on 100% of ticks (`REQ-EVAL-003`).
 
 ---
 
@@ -184,10 +217,10 @@ sequenceDiagram
 | `REQ-*` ID | Owning Rust Module Path(s) | Public Struct / Enum / Trait / Fn Symbols | Planned Phase 3–4 Test Module(s) |
 | :--- | :--- | :--- | :--- |
 | `REQ-CFG-001` | `src/config.rs`, `src/domain/types.rs` | `ACTIVE_ORDERS_PER_SIDE`, `MAX_STRATEGY_ACTIVE_ORDERS`, `DesiredBook` | `core::grid::tests` (P3), `sim::metrics::tests` (P3) |
-| `REQ-CFG-002` | `src/config.rs`, `src/domain/types.rs`, `src/core/grid.rs` | `NB_BARS`, `GRID_STEP_LN`, `GRID_HALF_RANGE_LN`, `TRIANGULAR_DENOM`, `BarNum`, `SlotIdx`, `GridSlots` | `domain::types::tests` (P3), `core::grid::tests` (P3) |
+| `REQ-CFG-002` | `src/config.rs`, `src/domain/types.rs`, `src/core/grid.rs` | `NB_BARS`, `GRID_STEP_LN`, `ADAPTIVE_GRID_SPREAD_ALPHA`, `GRID_HALF_RANGE_LN`, `TRIANGULAR_DENOM`, `BarNum`, `SlotIdx`, `GridSlots` | `domain::types::tests` (P3), `core::grid::tests` (P3) |
 | `REQ-CFG-003` | `src/config.rs`, `src/core/anchor.rs` | `EMA_HORIZON_SECS`, `EmaAnchor` | `core::anchor::tests` (P3) |
 | `REQ-CFG-004` | `src/config.rs`, `src/core/deadband.rs` | `DEADBAND_WINDOW_SECS`, `DEADBAND_WINDOW_MS`, `DeadbandWindow` | `core::deadband::tests` (P3) |
-| `REQ-CFG-005` | `src/config.rs`, `src/domain/money.rs`, `src/main.rs`, `src/core/grid.rs` | `TradingPair`, `ENV_TARGET_BASE_CURRENCY`, `ENV_TARGET_FIAT_CURRENCY`, `parse_dotenv`, `resolve_trading_pair`, `PairRules::try_new` | `config::tests` (P3), `domain::money::tests` (P3), `core::grid::tests` (P3) |
+| `REQ-CFG-005` | `src/config.rs`, `src/domain/money.rs`, `src/main.rs`, `src/core/grid.rs` | `TradingPair`, `HEAD_MIN_NOTIONAL_SAFETY_MULT`, `ENV_TARGET_BASE_CURRENCY`, `ENV_TARGET_FIAT_CURRENCY`, `parse_dotenv`, `resolve_trading_pair`, `PairRules::try_new` | `config::tests` (P3), `domain::money::tests` (P3), `core::grid::tests` (P3) |
 | `REQ-CFG-006` | `src/config.rs`, `src/main.rs` | `ConfigError`, `RunMode`, `SimRunConfig`, `LiveRunConfig`, `parse_cli_args` | `config::tests` (P3), `titan` workspace build gate (P2–P4) |
 | `REQ-VEN-001` | `src/config.rs`, `src/domain/money.rs`, `src/domain/types.rs`, `src/live/adapter.rs` | `POST_ONLY_INSTRUCTION`, `TradingPair::symbol_dash`, `VenueCommand::PlaceLimit`, `RevxVenueAdapter` | `live::adapter::tests` (`wiremock`, P4) |
 | `REQ-VEN-002` | `src/domain/money.rs`, `src/live/adapter.rs` | `TradingPair::symbol_slash`, `Price`, `BaseQty`, `QuoteAmount`, `PairRules::try_new`, `VenuePort::load_pair_rules` | `domain::money::tests` (P3), `live::adapter::tests` (P4) |
@@ -199,20 +232,20 @@ sequenceDiagram
 | `REQ-STR-001` | `src/domain/types.rs`, `src/core/deadband.rs`, `src/core/anchor.rs`, `src/core/engine.rs` | `BookTick::try_new`, `TsMs`, `StrategyEngine::step` | `domain::types::tests` (P3), `core::engine::tests` (P3) |
 | `REQ-STR-002` | `src/core/deadband.rs` | `DeadbandWindow`, `DeadbandWindow::observe`, `DeadbandWindow::current` | `core::deadband::tests` (unit + property, P3) |
 | `REQ-STR-003` | `src/core/anchor.rs` | `EmaAnchor`, `EmaAnchor::new`, `EmaAnchor::update` | `core::anchor::tests` (unit + property, P3) |
-| `REQ-STR-004` | `src/domain/types.rs`, `src/core/grid.rs` | `BarSide`, `BarNum`, `SlotIdx`, `SlotIdx::log_offset_ln`, `GridSlot`, `GridSlots` | `core::grid::tests` (bijection property, P3) |
+| `REQ-STR-004` | `src/domain/types.rs`, `src/core/grid.rs`, `src/config.rs` | `BarSide`, `BarNum`, `SlotIdx`, `SlotIdx::log_offset_ln`, `INVENTORY_SKEW_KAPPA`, `GridSlot`, `GridSlots` | `core::grid::tests` (bijection + non-contiguous property, P3) |
 | `REQ-STR-005` | `src/core/startup.rs` | `StartupInputs`, `StartupOptimizer::canonical_distance_ranks`, `StartupOptimizer::shift_for_split` | `core::startup::tests` (extreme $f_{\text{base}}$ + ranks, P3) |
 | `REQ-STR-006` | `src/core/startup.rs` | `StartupOptimizer::solve_l2_permutation`, `StartupOptimizer::feasible_sell_sum_bounds` | `core::startup::tests` ($L_2$ optimality property, P3) |
 | `REQ-STR-007` | `src/config.rs`, `src/core/startup.rs` | `STARTUP_SHIFT_PENALTY_WEIGHT`, `StartupPlan`, `StartupOptimizer::optimize` | `core::startup::tests` (50/50 centering + EMA pull, P3) |
-| `REQ-STR-008` | `src/core/grid.rs`, `src/domain/types.rs` | `select_desired_book`, `QuoteIntent`, `DesiredBook` | `core::grid::tests` (capital-safety + zero-redist, P3) |
-| `REQ-STR-009` | `src/core/grid.rs`, `src/domain/types.rs` | `ConfirmedFill`, `GridSlots::apply_fills_and_reorder`, `GridSlots::update_rearm_gates` | `core::grid::tests` (pool sum conservation + rearm, P3) |
-| `REQ-STR-010` | `src/config.rs`, `src/core/grid.rs`, `src/domain/types.rs` | `MAX_SKIP_SHIFT_STEPS_PER_TICK`, `ActiveSlotMask`, `SkipShiftOutcome`, `compute_skip_shift` | `core::grid::tests` (non-oscillation + lag guard, P3) |
-| `REQ-SIM-001` | `src/core/engine.rs`, `src/sim/mod.rs`, `src/live/runner.rs` | `StrategyEngine`, `TickStepInput`, `TickStepOutput`, `run_simulation`, `LiveRunner` | `core::engine::tests` (P3), `sim::tests` (P3), `live::runner::tests` (P4) |
+| `REQ-STR-008` | `src/core/grid.rs`, `src/domain/types.rs` | `select_desired_book`, `QuoteIntent`, `DesiredBook`, periodic inventory-fraction sync | `core::grid::tests` (capital-safety + zero-redist + weight sync, P3) |
+| `REQ-STR-009` | `src/core/grid.rs`, `src/domain/types.rs`, `src/config.rs` | `ConfirmedFill`, `MAX_REARM_STALL_BPS`, `GridSlots::apply_fills_and_reorder`, `GridSlots::update_rearm_gates` | `core::grid::tests` (pool sum conservation + bounded rearm, P3) |
+| `REQ-STR-010` | `src/config.rs`, `src/core/grid.rs`, `src/domain/types.rs` | `MAX_SKIP_SHIFT_STEPS_PER_TICK`, `MAX_REARM_STALL_BPS`, `ActiveSlotMask`, `SkipShiftOutcome`, `compute_skip_shift` | `core::grid::tests` (non-oscillation + deadlock-escape + lag guard, P3) |
+| `REQ-SIM-001` | `src/core/engine.rs`, `src/sim/mod.rs`, `src/live/runner.rs` | `StrategyEngine`, `TickStepInput`, `TickStepOutput`, `run_simulation`, `SimVenueHarness`, `LiveRunner` | `core::engine::tests` (P3), `sim::tests` (P3), `live::runner::tests` (P4) |
 | `REQ-SIM-002` | `src/sim/mod.rs`, `src/sim/reader.rs` | `SimError::SymbolMismatch`, `DatasetManifest`, `ManifestFileEntry`, `RawJsonlTick`, `ManifestReader` | `sim::reader::tests` (SHA-256 + symbol match + raw lexeme decimal, P3) |
 | `REQ-SIM-003` | `src/sim/exchange.rs`, `src/sim/mod.rs` | `SimExchange`, `SimError`, `run_simulation` | `sim::exchange::tests` (`x86_64` vs `riscv64` determinism, P3) |
-| `REQ-EXEC-001` | `src/reconciler/diff.rs`, `src/reconciler/mod.rs`, `src/domain/types.rs` | `CidSource`, `ClientCid`, `DiffPlan`, `compute_reconcile_diff`, `OrderReconciler` | `reconciler::diff::tests` (P4), `live::runner::tests` (P4) |
-| `REQ-EXEC-002` | `src/reconciler/pacing.rs`, `src/config.rs` | `DEFAULT_RETRY_AFTER_MS`, `FamilyPacer`, `FamilyPacer::record_rate_limited` | `reconciler::pacing::tests` (P4), `live::adapter::tests` (P4) |
+| `REQ-EXEC-001` | `src/reconciler/diff.rs`, `src/reconciler/shadow.rs`, `src/reconciler/mod.rs`, `src/config.rs`, `src/domain/types.rs` | `MIN_REPLACE_PRICE_DIFF_TICKS`, `MIN_REPLACE_PRICE_DIFF_BPS`, `MIN_QUOTE_DWELL_MS`, `CidSource`, `ClientCid`, `DiffPlan`, `compute_reconcile_diff`, `OrderReconciler` | `reconciler::diff::tests` (P4), `reconciler::shadow::tests` (`404` + `OrderFound` ID match, P4) |
+| `REQ-EXEC-002` | `src/reconciler/pacing.rs`, `src/reconciler/shadow.rs`, `src/config.rs` | `DEFAULT_RETRY_AFTER_MS`, `FamilyPacer`, `FamilyPacer::record_rate_limited`, `OrdersMutate` `429`/`Transient` recovery | `reconciler::pacing::tests` (P4), `live::adapter::tests` (P4) |
 | `REQ-EXEC-003` | `src/reconciler/shadow.rs`, `src/reconciler/mod.rs` | `ShadowOrderState::CancelingForRepost`, `ShadowBook::apply_event`, `OrderReconciler::on_venue_event` | `reconciler::shadow::tests` (P4), `live::adapter::tests` (P4) |
-| `REQ-EXEC-004` | `src/config.rs`, `src/reconciler/shadow.rs` | `VISIBILITY_GRACE_MS`, `ShadowOrderState::PendingVisibility`, `ShadowBook::is_within_visibility_grace` | `reconciler::shadow::tests` (`404` `<600ms` vs `>=600ms`, P4) |
+| `REQ-EXEC-004` | `src/config.rs`, `src/reconciler/shadow.rs`, `src/live/runner.rs` | `VISIBILITY_GRACE_MS`, `PENDING_RECONCILE_GRACE_MS`, `ShadowOrderState::PendingVisibility`, `ShadowBook::is_within_visibility_grace` | `reconciler::shadow::tests` (`404` `<1500ms` vs `>=1500ms`, `2000ms` reconcile, P4) |
 | `REQ-EXEC-005` | `src/reconciler/shadow.rs`, `src/reconciler/mod.rs`, `src/live/runner.rs` | `ShadowOrderState::PendingReconcile`, `OrderReconciler::fatal_halt_reason`, `LiveRunner::shutdown_kill_switch` | `reconciler::shadow::tests` (P4), `live::runner::tests` (P4) |
 | `REQ-EVAL-001` | `src/sim/exchange.rs` | `RestingSimOrder`, `SimExchange::step_strict_cross`, `SimExchange::apply_desired_book` | `sim::exchange::tests` (touch vs strict cross, P3) |
 | `REQ-EVAL-002` | `src/sim/metrics.rs` | `BenchmarkTracker`, `BenchmarkTracker::observe_mid` | `sim::metrics::tests` (50/50 static curve, P3) |
