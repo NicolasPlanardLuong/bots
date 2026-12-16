@@ -39,8 +39,11 @@ impl FamilyPacer {
 
     /// Advances `family` deadline by `MIN_INTERVAL_MS` (`112 ms`) upon dispatching a call (`REQ-VEN-006`, `REQ-EXEC-002`).
     pub fn record_sent(&mut self, family: EndpointFamily, now: TsMs) {
-        let _ = (self, family, now);
-        todo!("Phase 4: REQ-VEN-006, REQ-EXEC-002")
+        let target = now.saturating_add_ms(Self::MIN_INTERVAL_MS);
+        let idx = family as usize;
+        if target > self.next_allowed_at[idx] {
+            self.next_allowed_at[idx] = target;
+        }
     }
 
     /// Applies non-blocking `HTTP 429` backoff `now + retry_after_ms.unwrap_or(250)` to `family` (`REQ-VEN-006`, `REQ-EXEC-002`).
@@ -50,13 +53,48 @@ impl FamilyPacer {
         now: TsMs,
         retry_after_ms: Option<u64>,
     ) {
-        let _ = (self, family, now, retry_after_ms);
-        todo!("Phase 4: REQ-VEN-006, REQ-EXEC-002")
+        let wait_ms = retry_after_ms.unwrap_or(Self::FALLBACK_RETRY_AFTER_MS);
+        let target = now.saturating_add_ms(wait_ms);
+        let idx = family as usize;
+        if target > self.next_allowed_at[idx] {
+            self.next_allowed_at[idx] = target;
+        }
     }
 }
 
 impl Default for FamilyPacer {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn family_pacer_enforces_112ms_spacing_and_independent_429_ms_backoff() {
+        let mut pacer = FamilyPacer::new();
+        let t0 = TsMs::from_millis(1_000);
+        assert!(pacer.can_send(EndpointFamily::OrdersMutate, t0));
+        pacer.record_sent(EndpointFamily::OrdersMutate, t0);
+
+        assert!(!pacer.can_send(EndpointFamily::OrdersMutate, TsMs::from_millis(1_111)));
+        assert!(pacer.can_send(EndpointFamily::OrdersMutate, TsMs::from_millis(1_112)));
+        // Independent families remain unblocked (`REQ-VEN-006`):
+        assert!(pacer.can_send(EndpointFamily::MarketData, t0));
+
+        // Explicit Retry-After ms header (`25 ms`) and fallback (`250 ms`):
+        pacer.record_rate_limited(
+            EndpointFamily::MarketData,
+            TsMs::from_millis(2_000),
+            Some(40),
+        );
+        assert!(!pacer.can_send(EndpointFamily::MarketData, TsMs::from_millis(2_039)));
+        assert!(pacer.can_send(EndpointFamily::MarketData, TsMs::from_millis(2_040)));
+
+        pacer.record_rate_limited(EndpointFamily::AccountRead, TsMs::from_millis(2_000), None);
+        assert!(!pacer.can_send(EndpointFamily::AccountRead, TsMs::from_millis(2_249)));
+        assert!(pacer.can_send(EndpointFamily::AccountRead, TsMs::from_millis(2_250)));
     }
 }
