@@ -389,6 +389,39 @@ impl FixedDecimal {
         Self::from_unnormalized(lo, scale)
     }
 
+    /// Exact division `ceil((self * num) / denom)` evaluated at `target_scale` (`<= MAX_SCALE`) (`REQ-STR-008`).
+    pub fn mul_ratio_ceil_at_scale(
+        self,
+        num: u128,
+        denom: u128,
+        target_scale: u32,
+    ) -> Result<Self, MoneyError> {
+        if denom == 0 {
+            return Err(MoneyError::DivisionByZero);
+        }
+        if target_scale > Self::MAX_SCALE {
+            return Err(MoneyError::Overflow);
+        }
+        if self.is_zero() || num == 0 {
+            return Ok(Self::ZERO);
+        }
+        let (mut q, rem_nonzero) = if target_scale >= self.scale {
+            let scale_up = pow10_u128(target_scale - self.scale).ok_or(MoneyError::Overflow)?;
+            let factor = num.checked_mul(scale_up).ok_or(MoneyError::Overflow)?;
+            let (hi, lo) = mul_u128_wide(self.mantissa, factor);
+            div_u256_by_u128(hi, lo, denom).ok_or(MoneyError::Overflow)?
+        } else {
+            let scale_down = pow10_u128(self.scale - target_scale).ok_or(MoneyError::Overflow)?;
+            let full_denom = denom.checked_mul(scale_down).ok_or(MoneyError::Overflow)?;
+            let (hi, lo) = mul_u128_wide(self.mantissa, num);
+            div_u256_by_u128(hi, lo, full_denom).ok_or(MoneyError::Overflow)?
+        };
+        if rem_nonzero {
+            q = q.checked_add(1).ok_or(MoneyError::Overflow)?;
+        }
+        Self::from_raw(q, target_scale)
+    }
+
     /// Exact division `floor((self * num) / denom)` evaluated at `target_scale` (`<= MAX_SCALE`) (`REQ-STR-008`).
     pub fn mul_ratio_floor_at_scale(
         self,
@@ -562,7 +595,8 @@ impl Price {
         self.0
     }
 
-    /// Snaps an analytical raw grid price `f64` onto `price_step` using `mode` (`REQ-STR-008`, `REQ-VEN-002`).
+    /// Snaps an analytical raw grid price `f64` onto `price_step` using exact `FixedDecimal`
+    /// integer division and rounding (`scale >= 12`), eliminating `1 ULP` boundary drift (`REQ-STR-008`, `REQ-VEN-002`).
     pub fn snap_from_raw_f64(
         raw_px: f64,
         price_step: Self,
@@ -572,26 +606,39 @@ impl Price {
             return Err(MoneyError::NonPositiveValue);
         }
         let step_dec = price_step.0;
-        let step_f = step_dec.to_f64();
-        if !step_f.is_finite() || step_f <= 0.0 {
+        if step_dec.is_zero() {
             return Err(MoneyError::DivisionByZero);
         }
-        let ratio = raw_px / step_f;
-        let steps_f = match mode {
-            RoundMode::Down => ratio.floor(),
-            RoundMode::Up => ratio.ceil(),
+
+        // Convert `raw_px` into a decimal string at >= 12 fractional digits (or >= 12 significant
+        // digits for sub-unit prices), bounded to fit safely inside `u128` (`<= 34` total digits).
+        let int_digits = if raw_px >= 1.0 {
+            (raw_px.log10().floor() as i32).max(0) as u32 + 1
+        } else {
+            1
         };
-        if !steps_f.is_finite() || steps_f >= (u128::MAX as f64) {
-            return Err(MoneyError::Overflow);
+        let min_sig_frac = if raw_px < 1.0 {
+            ((-raw_px.log10().floor()) as i32).max(0) as u32 + 12
+        } else {
+            12
+        };
+        let max_safe_scale = 34u32.saturating_sub(int_digits);
+        let target_scale = step_dec
+            .scale()
+            .max(min_sig_frac)
+            .min(FixedDecimal::MAX_SCALE)
+            .min(max_safe_scale);
+
+        let raw_str = format!("{raw_px:.*}", target_scale as usize);
+        let raw_dec = FixedDecimal::parse_strict(&raw_str)?;
+        if raw_dec.is_zero() {
+            return match mode {
+                RoundMode::Down => Err(MoneyError::NonPositiveValue),
+                RoundMode::Up => Ok(price_step),
+            };
         }
-        if steps_f <= 0.0 {
-            return Err(MoneyError::NonPositiveValue);
-        }
-        let steps = steps_f as u128;
-        let mantissa = steps
-            .checked_mul(step_dec.mantissa())
-            .ok_or(MoneyError::Overflow)?;
-        Self::from_raw(mantissa, step_dec.scale())
+        let quantized = raw_dec.quantize(step_dec, mode)?;
+        Self::new(quantized)
     }
 
     /// Parses a strictly positive venue wire or JSON decimal token into `Price` (`REQ-VEN-003`, `REQ-SIM-002`).
@@ -750,6 +797,27 @@ impl QuoteAmount {
         }
         let notional = Self::raw_notional(price, size)?;
         notional.quantize(quote_settle_step, RoundMode::Down)
+    }
+
+    /// Computes `ceil_step(self * safety_bps / 10_000)` on `quote_settle_step` for head-bar safety floors (`REQ-CFG-005`, `REQ-STR-008`).
+    pub fn scale_bps_ceil_to_step(
+        self,
+        safety_bps: u128,
+        quote_settle_step: Self,
+    ) -> Result<Self, MoneyError> {
+        if quote_settle_step.is_zero() {
+            return Err(MoneyError::DivisionByZero);
+        }
+        if self.is_zero() || safety_bps == 0 {
+            return Ok(Self::ZERO);
+        }
+        let scale = self
+            .0
+            .scale()
+            .saturating_add(4)
+            .clamp(8, FixedDecimal::MAX_SCALE);
+        let scaled = self.0.mul_ratio_ceil_at_scale(safety_bps, 10_000, scale)?;
+        Self::new(scaled).quantize(quote_settle_step, RoundMode::Up)
     }
 
     /// Floors `budget` to `quote_settle_step` and converts downward to `base_step`
@@ -1016,5 +1084,34 @@ mod tests {
                 "settled budget {b_settle} exceeded raw budget {budget}"
             );
         }
+    }
+
+    #[test]
+    fn snap_from_raw_f64_is_exact_on_step_multiples_and_safety_floor_rounds_up() {
+        let step_001 = Price::parse_wire("0.01").unwrap();
+        // Classic binary64 ULP pitfalls: 1220.05 / 0.01 = 122004.99999999999 and 123.45 / 0.01 = 12345.000000000002
+        for (raw, expected) in [
+            (1220.05_f64, "1220.05"),
+            (123.45_f64, "123.45"),
+            (0.01_f64 * 122005.0_f64, "1220.05"),
+            (100.00_f64, "100"),
+            (0.00012345_f64, "0.00012345"),
+        ] {
+            let step = if raw < 0.01 {
+                Price::parse_wire("0.00000001").unwrap()
+            } else {
+                step_001
+            };
+            let down = Price::snap_from_raw_f64(raw, step, RoundMode::Down).unwrap();
+            let up = Price::snap_from_raw_f64(raw, step, RoundMode::Up).unwrap();
+            assert_eq!(down.format_wire().unwrap(), expected);
+            assert_eq!(up.format_wire().unwrap(), expected);
+        }
+
+        // Verify 1.05x safety floor rounds upward cleanly on quote_settle_step (`AUD-009`):
+        let min_q = QuoteAmount::parse_wire("0.10").unwrap();
+        let settle_step = QuoteAmount::parse_wire("0.01").unwrap();
+        let floored = min_q.scale_bps_ceil_to_step(10_500, settle_step).unwrap();
+        assert_eq!(floored, QuoteAmount::parse_wire("0.11").unwrap());
     }
 }

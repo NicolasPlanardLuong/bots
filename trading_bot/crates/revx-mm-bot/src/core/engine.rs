@@ -8,7 +8,10 @@ use std::fmt;
 
 use crate::core::anchor::EmaAnchor;
 use crate::core::deadband::DeadbandWindow;
-use crate::core::grid::{GridSlots, compute_skip_shift, select_desired_book};
+use crate::core::grid::{
+    GridSlots, SideInventoryContext, compute_base_inventory_fraction,
+    compute_skip_shift_with_context, inventory_skew_ln, select_desired_book,
+};
 use crate::core::startup::{StartupInputs, StartupOptimizer};
 use crate::domain::{
     ActiveSlotMask, BalanceSnapshot, BookTick, ConfirmedFill, DesiredBook, DomainTypeError,
@@ -147,26 +150,53 @@ impl StrategyEngine {
             return Err(EngineError::NonPositiveInitialEquity);
         };
 
-        // Step 3: Apply confirmed full fills, flip slot sides, latch pending_rearm=true, and reorder side pools (`REQ-STR-009`).
+        // Compute continuous bounded inventory skew (`REQ-STR-004`, `AUD-010`).
+        let f_base = compute_base_inventory_fraction(input.balances, mid_px);
+        let skew_ln = inventory_skew_ln(f_base);
+        let effective_anchor = anchor_m * skew_ln.exp();
+        let inv_ctx = SideInventoryContext::from_balances(input.balances, &tick, &self.rules)?;
+
+        // Step 3: Apply confirmed full fills (flip side, latch pending_rearm=true, record last_fill_price) (`REQ-STR-009`).
         if !input.confirmed_fills.is_empty() {
-            let eff_center_pre = anchor_m * self.shift_ln.exp();
-            slots.apply_fills_and_reorder(input.confirmed_fills, mid_px, eff_center_pre, delta_t);
+            slots.apply_fills_flip_only(input.confirmed_fills);
         }
 
-        // Step 4: Skipped-order grid shift excluding active_mask and pending_rearm slots (`REQ-STR-010`).
-        let skip_outcome = compute_skip_shift(
+        // Rebalance exhausted side if one side has 0 slots while holding > 2*min_quote_size (`AUD-009`).
+        let rebalanced = slots.rebalance_exhausted_side(
+            input.active_mask,
+            input.balances,
+            &tick,
+            &self.rules,
+        )?;
+
+        // Step 4: Skipped-order grid shift with deadlock-escape & non-contiguous resilience (`REQ-STR-010`, `AUD-001`, `AUD-008`),
+        // followed by post-shift pool re-sort when fills or rebalancing occurred (`AUD-013`).
+        let skip_outcome = compute_skip_shift_with_context(
             slots,
             input.active_mask,
-            anchor_m,
+            effective_anchor,
             self.shift_ln,
             delta_t,
             &tick,
+            inv_ctx,
         );
         self.shift_ln = skip_outcome.new_shift_ln;
-        let eff_center = anchor_m * self.shift_ln.exp();
+        let eff_center = effective_anchor * self.shift_ln.exp();
 
-        // Step 5: Clear pending_rearm gates satisfying half-deadband + POST_ONLY BBO + non-losing fill gate (`REQ-STR-009`).
-        slots.update_rearm_gates(&tick, mid_px, delta_t, eff_center, &self.rules);
+        if !input.confirmed_fills.is_empty() || rebalanced {
+            slots.reorder_side_pools_for_tick(&tick, eff_center, delta_t);
+        }
+
+        // Step 5: Clear pending_rearm gates satisfying half-deadband + POST_ONLY BBO + bounded non-losing fill gate (`REQ-STR-009`, `AUD-001`).
+        slots.update_rearm_gates_with_unlock(
+            &tick,
+            mid_px,
+            delta_t,
+            eff_center,
+            &self.rules,
+            skip_outcome.deadlock_unlocked_buy,
+            skip_outcome.deadlock_unlocked_sell,
+        );
 
         // Step 6: Emit capital-safe top-2 passive quotes per side (`REQ-STR-008`, `REQ-VEN-004`).
         let desired_book = select_desired_book(
@@ -228,7 +258,7 @@ impl StrategyEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{BaseQty, QuoteAmount, TradingPair};
+    use crate::domain::{BaseQty, QuoteAmount, RoundMode, TradingPair};
 
     #[test]
     fn strategy_engine_skips_degenerate_ticks_without_mutating_state() {
@@ -243,7 +273,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut engine = StrategyEngine::new(rules, None).unwrap();
+        let mut engine = StrategyEngine::new(rules.clone(), None).unwrap();
         let mask = ActiveSlotMask::empty();
         let balances = BalanceSnapshot {
             free_quote: QuoteAmount::parse_wire("25000").unwrap(),
@@ -294,5 +324,236 @@ mod tests {
         assert!(!deg1.tick_accepted);
         assert_eq!(deg1.anchor_m, ok1.anchor_m);
         assert_eq!(deg1.deadband_ln, ok1.deadband_ln);
+    }
+
+    #[test]
+    fn engine_breaks_pending_rearm_deadlock_after_3pct_drop_and_2pct_rebound() {
+        let pair = TradingPair::try_new("SOL", "USD").unwrap();
+        let rules = PairRules::try_new(
+            pair,
+            Price::parse_wire("0.01").unwrap(),
+            QuoteAmount::parse_wire("0.01").unwrap(),
+            BaseQty::parse_wire("0.00000001").unwrap(),
+            BaseQty::parse_wire("0.00001").unwrap(),
+            QuoteAmount::parse_wire("0.10").unwrap(),
+        )
+        .unwrap();
+
+        let mut engine = StrategyEngine::new(rules.clone(), None).unwrap();
+        let mask = ActiveSlotMask::empty();
+        // Start slightly base-light so K_sell is small (20 Sell slots, 180 Buy slots), then drop -3%
+        // and simulate fills flipping all Sell slots into pending_rearm=true, then rebound +2%.
+        let mut bal = BalanceSnapshot {
+            free_quote: QuoteAmount::parse_wire("1900").unwrap(),
+            reserved_quote: QuoteAmount::ZERO,
+            free_base: BaseQty::parse_wire("0.16").unwrap(),
+            reserved_base: BaseQty::ZERO,
+        };
+
+        let out0 = engine
+            .step(TickStepInput {
+                raw_ts: TsMs::from_millis(1_000),
+                raw_bid: Some(Price::parse_wire("1250.00").unwrap()),
+                raw_ask: Some(Price::parse_wire("1250.80").unwrap()),
+                confirmed_fills: &[],
+                active_mask: &mask,
+                balances: &bal,
+            })
+            .unwrap();
+        assert!(out0.tick_accepted);
+
+        // Simulate -3% drop (1250 -> 1212.50) in 10 steps while filling any resting Sell slot so every
+        // Sell slot ends up with pending_rearm = true (`last_fill_price` around 1250) and shift_ln drops ~ -300 bps:
+        let mut ts = 2_000u64;
+        for step_i in 1..=10 {
+            let mid = 1250.0 * (1.0 - 0.003 * (step_i as f64));
+            let bid =
+                Price::snap_from_raw_f64(mid - 0.40, rules.price_step, RoundMode::Down).unwrap();
+            let ask =
+                Price::snap_from_raw_f64(mid + 0.40, rules.price_step, RoundMode::Up).unwrap();
+
+            // Collect all current Sell slots to flip them into pending_rearm Buy or flip Buy into pending_rearm Sell
+            let mut fills = Vec::new();
+            if let Some(slots) = engine.slots() {
+                for (k, s) in slots.as_array().iter().enumerate() {
+                    if s.side == crate::domain::BarSide::Buy && k >= 180 && !s.pending_rearm {
+                        fills.push(ConfirmedFill {
+                            slot: crate::domain::SlotIdx::from_usize(k).unwrap(),
+                            side: crate::domain::BarSide::Buy,
+                            price: Price::parse_wire("1248.00").unwrap(),
+                            base_size: BaseQty::parse_wire("0.001").unwrap(),
+                            ts: TsMs::from_millis(ts),
+                        });
+                    }
+                }
+            }
+            let _ = engine
+                .step(TickStepInput {
+                    raw_ts: TsMs::from_millis(ts),
+                    raw_bid: Some(bid),
+                    raw_ask: Some(ask),
+                    confirmed_fills: &fills,
+                    active_mask: &mask,
+                    balances: &bal,
+                })
+                .unwrap();
+            ts += 1_000;
+        }
+
+        // Now force all Sell slots to pending_rearm = true with high last_fill_price=1248.00 while
+        // holding free_base=0.05 (enough to quote Sell), replicating the AUD-001 stall state at ~1212.50.
+        if let Some(slots) = engine.slots.as_mut() {
+            slots.latch_all_sells_pending_rearm_for_test(Price::parse_wire("1248.00").unwrap());
+        }
+        bal.free_base = BaseQty::parse_wire("0.05").unwrap();
+
+        // First verify anti-losing-flip protection for small < 150 bps move (1212.50 -> 1218.00 = +45 bps):
+        let small_rebound = engine
+            .step(TickStepInput {
+                raw_ts: TsMs::from_millis(ts),
+                raw_bid: Some(Price::parse_wire("1217.60").unwrap()),
+                raw_ask: Some(Price::parse_wire("1218.40").unwrap()),
+                confirmed_fills: &[],
+                active_mask: &mask,
+                balances: &bal,
+            })
+            .unwrap();
+        assert_eq!(small_rebound.desired_book.sells.iter().flatten().count(), 0);
+
+        // Now rebound +2.0% from 1212.50 -> 1236.75 (> 150 bps drift above stalled grid):
+        // Deadlock breaker MUST unlock skip-shift and rearm Sell quotes!
+        ts += 1_000;
+        let rebound = engine
+            .step(TickStepInput {
+                raw_ts: TsMs::from_millis(ts),
+                raw_bid: Some(Price::parse_wire("1236.35").unwrap()),
+                raw_ask: Some(Price::parse_wire("1237.15").unwrap()),
+                confirmed_fills: &[],
+                active_mask: &mask,
+                balances: &bal,
+            })
+            .unwrap();
+        assert!(
+            rebound.skip_shift_steps > 0,
+            "expected upward skip-shift recovery"
+        );
+        assert!(
+            rebound.desired_book.sells.iter().flatten().count() >= 1,
+            "Sell side must recover from pending_rearm deadlock after >150 bps rebound"
+        );
+        assert!(engine.slots().unwrap().verify_bijection());
+    }
+
+    #[test]
+    fn continuous_inventory_skew_brakes_directional_accumulation_and_post_shift_reorder_tracks_center()
+     {
+        let pair = TradingPair::try_new("SOL", "USD").unwrap();
+        let rules = PairRules::try_new(
+            pair,
+            Price::parse_wire("0.01").unwrap(),
+            QuoteAmount::parse_wire("0.01").unwrap(),
+            BaseQty::parse_wire("0.00000001").unwrap(),
+            BaseQty::parse_wire("0.00001").unwrap(),
+            QuoteAmount::parse_wire("0.10").unwrap(),
+        )
+        .unwrap();
+
+        let tick = (
+            Some(Price::parse_wire("999.60").unwrap()),
+            Some(Price::parse_wire("1000.40").unwrap()),
+        );
+        let mask = ActiveSlotMask::empty();
+
+        // Engine A & Engine B both start 50/50 at 1000.0 so K_sell=100, shift_0=0 identically
+        let mut eng_neutral = StrategyEngine::new(rules.clone(), Some(1000.0)).unwrap();
+        let mut eng_heavy_base = StrategyEngine::new(rules, Some(1000.0)).unwrap();
+        let bal_neutral = BalanceSnapshot {
+            free_quote: QuoteAmount::parse_wire("1000").unwrap(),
+            reserved_quote: QuoteAmount::ZERO,
+            free_base: BaseQty::parse_wire("1.0").unwrap(),
+            reserved_base: BaseQty::ZERO,
+        };
+        let out_n = eng_neutral
+            .step(TickStepInput {
+                raw_ts: TsMs::from_millis(1_000),
+                raw_bid: tick.0,
+                raw_ask: tick.1,
+                confirmed_fills: &[],
+                active_mask: &mask,
+                balances: &bal_neutral,
+            })
+            .unwrap();
+        let _ = eng_heavy_base
+            .step(TickStepInput {
+                raw_ts: TsMs::from_millis(1_000),
+                raw_bid: tick.0,
+                raw_ask: tick.1,
+                confirmed_fills: &[],
+                active_mask: &mask,
+                balances: &bal_neutral,
+            })
+            .unwrap();
+
+        // On tick 2, Engine B holds heavy base (f_base = 0.90 => skew = -16 bps) while Engine A stays 50/50.
+        // Heavy-base skew MUST push Buy quotes lower (braking accumulation) and pull Sell quotes closer to ask.
+        let bal_heavy_base = BalanceSnapshot {
+            free_quote: QuoteAmount::parse_wire("200").unwrap(),
+            reserved_quote: QuoteAmount::ZERO,
+            free_base: BaseQty::parse_wire("1.8").unwrap(),
+            reserved_base: BaseQty::ZERO,
+        };
+        let out_n2 = eng_neutral
+            .step(TickStepInput {
+                raw_ts: TsMs::from_millis(2_000),
+                raw_bid: tick.0,
+                raw_ask: tick.1,
+                confirmed_fills: &[],
+                active_mask: &mask,
+                balances: &bal_neutral,
+            })
+            .unwrap();
+        let out_hb2 = eng_heavy_base
+            .step(TickStepInput {
+                raw_ts: TsMs::from_millis(2_000),
+                raw_bid: tick.0,
+                raw_ask: tick.1,
+                confirmed_fills: &[],
+                active_mask: &mask,
+                balances: &bal_heavy_base,
+            })
+            .unwrap();
+        assert!(out_n.tick_accepted && out_n2.tick_accepted && out_hb2.tick_accepted);
+        let buy_n = out_n2.desired_book.buys[0].unwrap().price;
+        let buy_hb = out_hb2.desired_book.buys[0].unwrap().price;
+        assert!(
+            buy_hb < buy_n,
+            "heavy-base skew should quote buys strictly below neutral ({buy_hb} < {buy_n})"
+        );
+
+        // Post-shift pool re-sort test (`AUD-013`): simultaneous fill + +80 bps jump
+        let fill_slot = out_n2.desired_book.sells[0].unwrap().slot;
+        let out_jump = eng_neutral
+            .step(TickStepInput {
+                raw_ts: TsMs::from_millis(3_000),
+                raw_bid: Some(Price::parse_wire("1002.60").unwrap()),
+                raw_ask: Some(Price::parse_wire("1003.40").unwrap()),
+                confirmed_fills: &[ConfirmedFill {
+                    slot: fill_slot,
+                    side: crate::domain::BarSide::Sell,
+                    price: out_n2.desired_book.sells[0].unwrap().price,
+                    base_size: out_n2.desired_book.sells[0].unwrap().base_size,
+                    ts: TsMs::from_millis(3_000),
+                }],
+                active_mask: &mask,
+                balances: &bal_neutral,
+            })
+            .unwrap();
+        assert!(out_jump.skip_shift_steps > 0);
+        assert!(eng_neutral.slots().unwrap().verify_bijection());
+        // Verify Sell bar_num=1 (or minimum Sell bar_num) sits on the Sell slot emitted nearest mid
+        let sells: Vec<_> = out_jump.desired_book.sells.iter().flatten().collect();
+        if sells.len() == 2 {
+            assert!(sells[0].bar_num <= sells[1].bar_num);
+        }
     }
 }

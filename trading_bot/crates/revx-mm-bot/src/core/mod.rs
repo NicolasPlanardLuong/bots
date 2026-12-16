@@ -12,7 +12,10 @@ pub use anchor::EmaAnchor;
 pub use deadband::DeadbandWindow;
 pub use engine::{EngineError, StrategyEngine, TickStepInput, TickStepOutput};
 pub use grid::{
-    GridSlots, SkipShiftOutcome, compute_skip_shift, deadband_half_gap_ln, raw_slot_price,
+    GridRawPrices, GridSlots, SideInventoryContext, SkipShiftOutcome,
+    compute_base_inventory_fraction, compute_grid_raw_prices, compute_skip_shift,
+    compute_skip_shift_with_context, deadband_half_gap_ln, deadband_half_gap_ln_with_step,
+    effective_grid_step_ln, inventory_skew_ln, raw_slot_price, raw_slot_price_with_step,
     select_desired_book,
 };
 pub use startup::{StartupInputs, StartupOptimizer, StartupPlan};

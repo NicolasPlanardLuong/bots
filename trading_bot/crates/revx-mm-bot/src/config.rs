@@ -1,13 +1,13 @@
-//! Compile-time locked v2 strategy constants, pure-`std` `.env` parser, and runtime configuration.
+//! Compile-time locked v2.1 strategy constants, pure-`std` `.env` parser, and runtime configuration.
 //!
 //! Traceability:
 //! - `REQ-CFG-001`: `ACTIVE_ORDERS_PER_SIDE = 2`, `MAX_STRATEGY_ACTIVE_ORDERS = 4`.
-//! - `REQ-CFG-002`: `NB_BARS = 200`, `GRID_STEP_LN = 1e-4`, `GRID_HALF_RANGE_LN = 1e-2`, `TRIANGULAR_DENOM = 20_100`.
+//! - `REQ-CFG-002`: `NB_BARS = 200`, `GRID_STEP_LN = 1e-4`, `ADAPTIVE_STEP_SPREAD_ALPHA = 0.25`, `GRID_HALF_RANGE_LN = 1e-2`, `TRIANGULAR_DENOM = 20_100`.
 //! - `REQ-CFG-003`: `EMA_HORIZON_SECS = 86_400`.
 //! - `REQ-CFG-004`: `DEADBAND_WINDOW_SECS = 60` (`DEADBAND_WINDOW_MS = 60_000`).
-//! - `REQ-CFG-005`: Pure-`std` `.env` parsing and `TradingPair` resolution (`TARGET_BASE_CURRENCY`, `TARGET_FIAT_CURRENCY`).
+//! - `REQ-CFG-005`: Pure-`std` `.env` parsing, `MIN_NOTIONAL_SAFETY_FACTOR_BPS = 10_500`, and `TradingPair` resolution (`TARGET_BASE_CURRENCY`, `TARGET_FIAT_CURRENCY`).
 //! - `REQ-CFG-006`: Zero runtime overrides for locked strategy parameters; pure-`std` anti-bloat enforcement.
-//! - `REQ-VEN-001`, `REQ-VEN-005`, `REQ-VEN-006`, `REQ-VEN-007`, `REQ-STR-007`, `REQ-STR-010`, `REQ-EXEC-002`, `REQ-EXEC-004`.
+//! - `REQ-VEN-001`, `REQ-VEN-005..007`, `REQ-STR-004`, `REQ-STR-007..010`, `REQ-EXEC-001..005`.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -30,8 +30,20 @@ pub const POST_ONLY_INSTRUCTION: &str = "POST_ONLY";
 /// Hard strategy ceiling across both sides (`2 * 2 = 4`) (`REQ-CFG-001`).
 pub const MAX_STRATEGY_ACTIVE_ORDERS: usize = ACTIVE_ORDERS_PER_SIDE * 2;
 
-/// Fixed log-space grid step $\Delta = 1\text{ bp} = 10^{-4}$ (`REQ-CFG-002`, `REQ-STR-004`).
+/// Fixed log-space grid step floor $\Delta = 1\text{ bp} = 10^{-4}$ (`REQ-CFG-002`, `REQ-STR-004`).
 pub const GRID_STEP_LN: f64 = 1e-4;
+
+/// Spread-adaptive grid step multiplier $\alpha = 0.25$ (`\Delta_eff(t) = max(\Delta, \alpha * \delta_t)`) (`REQ-CFG-002`, `REQ-STR-004`).
+pub const ADAPTIVE_STEP_SPREAD_ALPHA: f64 = 0.25;
+
+/// Continuous bounded inventory skew slope $\kappa = 0.0040$ (`±20 bps` max at $f_{\text{base}} \in \{0, 1\}$) (`REQ-STR-004`).
+pub const INVENTORY_SKEW_KAPPA: f64 = 0.0040;
+
+/// Minimum notional safety multiplier in basis points (`10_500 bps = 1.05x min_quote_size`) (`REQ-CFG-005`, `REQ-STR-008`).
+pub const MIN_NOTIONAL_SAFETY_FACTOR_BPS: u128 = 10_500;
+
+/// Maximum log-distance stall (`150 bps = 0.015`) before `pending_rearm` / `last_fill_price` yields to skip-shift (`REQ-STR-009`, `REQ-STR-010`).
+pub const DEADLOCK_MAX_MID_DRIFT_LN: f64 = 0.015;
 
 /// Fixed log-space grid half-range $W = 100\text{ bp} = 1\% = 10^{-2}$ (`REQ-CFG-002`, `REQ-STR-007`).
 pub const GRID_HALF_RANGE_LN: f64 = 1e-2;
@@ -66,8 +78,20 @@ pub const CLIENT_MIN_INTERVAL_MS: u64 = 112;
 /// Fallback rate-limit backoff duration when `HTTP 429` omits `Retry-After` (`REQ-VEN-006`, `REQ-EXEC-002`).
 pub const DEFAULT_RETRY_AFTER_MS: u64 = 250;
 
+/// Minimum price difference in `price_step` ticks required (alongside bps threshold) to issue a non-urgent `PUT` replace (`REQ-EXEC-001`).
+pub const MIN_REPLACE_PRICE_DIFF_TICKS: u64 = 2;
+
+/// Minimum relative price difference in basis points required (alongside tick threshold) to issue a non-urgent `PUT` replace (`REQ-EXEC-001`).
+pub const MIN_REPLACE_PRICE_DIFF_BPS: f64 = 1.0;
+
+/// Minimum resting dwell duration in milliseconds before issuing a non-urgent `PUT` replace (`REQ-EXEC-001`).
+pub const MIN_QUOTE_DWELL_MS: u64 = 2_000;
+
 /// Post-placement / post-replace `GET /orders/{id}` indexing visibility grace window (`REQ-VEN-007`, `REQ-EXEC-004`).
-pub const VISIBILITY_GRACE_MS: u64 = 600;
+pub const VISIBILITY_GRACE_MS: u64 = 1_500;
+
+/// Post-entry reconciliation grace window in `PendingReconcile` (`REQ-EXEC-004`, `REQ-EXEC-005`).
+pub const PENDING_RECONCILE_GRACE_MS: u64 = 2_000;
 
 /// Default canonical offline benchmark starting total quote equity (`10,000` whole quote units) (`REQ-EVAL-002`).
 pub const DEFAULT_SIM_INITIAL_EQUITY_QUOTE: u128 = 10_000;
@@ -144,11 +168,21 @@ pub fn parse_dotenv(contents: &str) -> Result<Vec<(String, String)>, ConfigError
         }
 
         let val_trimmed = raw_val.trim();
-        let value = if val_trimmed.len() >= 2
-            && ((val_trimmed.starts_with('"') && val_trimmed.ends_with('"'))
-                || (val_trimmed.starts_with('\'') && val_trimmed.ends_with('\'')))
+        let value = if let Some(first_byte) = val_trimmed.as_bytes().first().copied()
+            && (first_byte == b'"' || first_byte == b'\'')
         {
-            &val_trimmed[1..val_trimmed.len() - 1]
+            let quote = first_byte as char;
+            let rest = &val_trimmed[1..];
+            let Some(end_offset) = rest.find(quote) else {
+                return Err(ConfigError::MalformedDotEnv { line: line_no });
+            };
+            let trailing = rest[end_offset + 1..].trim();
+            if !trailing.is_empty() && !trailing.starts_with('#') {
+                return Err(ConfigError::MalformedDotEnv { line: line_no });
+            }
+            &rest[..end_offset]
+        } else if val_trimmed.starts_with('#') {
+            ""
         } else {
             val_trimmed
                 .split_once(" #")
@@ -274,6 +308,14 @@ fn is_forbidden_tuning_flag(flag: &str) -> bool {
             | "--client-pacing-rps"
             | "--client-min-interval-ms"
             | "--visibility-grace-ms"
+            | "--pending-reconcile-grace-ms"
+            | "--adaptive-step-spread-alpha"
+            | "--inventory-skew-kappa"
+            | "--min-notional-safety-factor-bps"
+            | "--deadlock-max-mid-drift-ln"
+            | "--min-replace-price-diff-ticks"
+            | "--min-replace-price-diff-bps"
+            | "--min-quote-dwell-ms"
             | "--retry-after-ms"
             | "--triangular-denom"
     )
@@ -516,12 +558,31 @@ mod tests {
 
     #[test]
     fn resolve_pair_falls_back_to_quoted_and_commented_dotenv() {
-        let dotenv = "\n# Active pair\nexport TARGET_BASE_CURRENCY=\"SOL\"\nTARGET_FIAT_CURRENCY=USD # fiat quote\n";
+        let dotenv = "\n# Active pair\nexport TARGET_BASE_CURRENCY=\"SOL\" # base asset\nTARGET_FIAT_CURRENCY='USD' # fiat quote\n";
         let pair = resolve_trading_pair(None, None, Some(dotenv));
         assert!(pair.is_ok());
         if let Ok(p) = pair {
             assert_eq!(p.symbol_dash(), "SOL-USD");
         }
+
+        // Quoted value containing '#' inside quotes + trailing comment (`AUD-013`)
+        let inner_hash =
+            "KEY_A=\"val#inside\" # trailing comment\nKEY_B='single # inner'\t# tab comment\n";
+        let parsed = parse_dotenv(inner_hash).unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                ("KEY_A".to_string(), "val#inside".to_string()),
+                ("KEY_B".to_string(), "single # inner".to_string()),
+            ]
+        );
+
+        // Unclosed quote must fail deterministically (`AUD-013`)
+        let unclosed = "TARGET_BASE_CURRENCY=\"SOL\nTARGET_FIAT_CURRENCY=USD\n";
+        assert_eq!(
+            parse_dotenv(unclosed),
+            Err(ConfigError::MalformedDotEnv { line: 1 })
+        );
     }
 
     #[test]

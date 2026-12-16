@@ -883,11 +883,11 @@ mod tests {
             }
         );
 
-        // 3. 404 at >= 600 ms (2_600) triggers historical reconciliation (`REQ-EXEC-004`):
+        // 3. 404 at >= VISIBILITY_GRACE_MS (2_000 + 1_500 = 3_500) triggers historical reconciliation (`REQ-EXEC-004`):
         let eff_late = book.apply_event(&VenueEvent::OrderNotFound404 {
             slot: Some(slot),
             venue_order_id: vid2.clone(),
-            at: TsMs::from_millis(2_600),
+            at: TsMs::from_millis(2_000 + VISIBILITY_GRACE_MS),
         });
         assert!(
             eff_late
@@ -903,7 +903,7 @@ mod tests {
             slot,
             venue_order_id: vid2.clone(),
             insufficient_funds: false,
-            at: TsMs::from_millis(2_700),
+            at: TsMs::from_millis(3_600),
         });
         assert!(matches!(
             book.get(slot).unwrap().state,
@@ -934,14 +934,14 @@ mod tests {
                 price: px2,
                 base_size: qty,
             },
-            TsMs::from_millis(3_000),
+            TsMs::from_millis(3_700),
         );
         let eff_amb = book.apply_event(&VenueEvent::AmbiguousMutation {
             slot: Some(slot2),
             family: crate::domain::EndpointFamily::OrdersMutate,
             client_order_id: Some(cid3),
             venue_order_id: None,
-            at: TsMs::from_millis(3_000),
+            at: TsMs::from_millis(3_700),
         });
         assert!(matches!(
             book.get(slot2).unwrap().state,

@@ -1,13 +1,16 @@
-//! Bijection-enforcing 200-bar virtual grid container, sizing, fill reordering, and skip shift.
+//! Bijection-enforcing 200-bar virtual grid container, adaptive sizing, skew, fill reordering, and skip shift.
 //!
 //! Traceability:
 //! - `REQ-CFG-001`: Maximum `2` desired orders per side (`DesiredBook`).
-//! - `REQ-CFG-002`, `REQ-STR-004`: Private `[GridSlot; 200]` array enforcing `{1..=200}` bijection (`sum == 20_100`).
-//! - `REQ-CFG-005`, `REQ-VEN-004`, `REQ-STR-008`: Triangular sizing, `quote_settle_step`-floored buy alignment, zero redistribution.
-//! - `REQ-STR-009`: Same-node fill flip, $\frac{1}{2}\delta_t$ + BBO `pending_rearm` gate, per-side monotonic pool re-sort.
-//! - `REQ-STR-010`: Skipped-order grid shift ($\pm 1\text{ bp}$) excluding active slots with non-contiguous lag guard.
+//! - `REQ-CFG-002`, `REQ-STR-004`: Private `[GridSlot; 200]` array enforcing `{1..=200}` bijection (`sum == 20_100`), spread-adaptive $\Delta_{\text{eff}}(t)$, continuous inventory skew $\text{skew}_t$, and non-contiguous ordinal protection.
+//! - `REQ-CFG-005`, `REQ-VEN-004`, `REQ-STR-008`: Triangular sizing with `1.05x` safety floor, `quote_settle_step`-floored buy alignment, exhausted-side slot rebalancing, zero redistribution.
+//! - `REQ-STR-009`: Same-node fill flip, $\frac{1}{2}\delta_t$ + BBO + `150 bps`-bounded `last_fill_price` `pending_rearm` gate, post-shift per-side monotonic pool re-sort.
+//! - `REQ-STR-010`: Deadlock-free skipped-order grid shift ($\pm 1\text{ bp}$) excluding active slots with non-contiguous resilience.
 
-use crate::config::{ACTIVE_ORDERS_PER_SIDE, GRID_STEP_LN, MAX_SKIP_SHIFT_STEPS_PER_TICK};
+use crate::config::{
+    ACTIVE_ORDERS_PER_SIDE, ADAPTIVE_STEP_SPREAD_ALPHA, DEADLOCK_MAX_MID_DRIFT_LN, GRID_STEP_LN,
+    INVENTORY_SKEW_KAPPA, MAX_SKIP_SHIFT_STEPS_PER_TICK, MIN_NOTIONAL_SAFETY_FACTOR_BPS,
+};
 use crate::core::engine::EngineError;
 use crate::domain::{
     ActiveSlotMask, BalanceSnapshot, BarNum, BarSide, BookTick, ConfirmedFill, DesiredBook,
@@ -15,25 +18,162 @@ use crate::domain::{
     RoundMode, SlotIdx, TRIANGULAR_DENOM,
 };
 
+/// Spread-adaptive effective log-space grid step $\Delta_{\text{eff}}(t) = \max(\Delta, \alpha \cdot \delta_t)$ (`REQ-CFG-002`, `REQ-STR-004`).
+#[inline]
+pub fn effective_grid_step_ln(deadband_ln: f64) -> f64 {
+    if !deadband_ln.is_finite() || deadband_ln <= 0.0 {
+        return GRID_STEP_LN;
+    }
+    GRID_STEP_LN.max(ADAPTIVE_STEP_SPREAD_ALPHA * deadband_ln)
+}
+
 /// Dynamic half-deadband grid spacing $g_t = \max(0.0,\; \frac{1}{2}\delta_t - \frac{1}{2}\Delta)$ (`REQ-STR-004`).
 #[inline]
 pub fn deadband_half_gap_ln(deadband_ln: f64) -> f64 {
+    deadband_half_gap_ln_with_step(deadband_ln, GRID_STEP_LN)
+}
+
+/// Dynamic half-deadband grid spacing $g_t = \max(0.0,\; \frac{1}{2}\delta_t - \frac{1}{2}\Delta_{\text{eff}})$ (`REQ-STR-004`).
+#[inline]
+pub fn deadband_half_gap_ln_with_step(deadband_ln: f64, step_ln: f64) -> f64 {
     if !deadband_ln.is_finite() || deadband_ln <= 0.0 {
         return 0.0;
     }
-    (0.5 * deadband_ln - 0.5 * GRID_STEP_LN).max(0.0)
+    (0.5 * deadband_ln - 0.5 * step_ln).max(0.0)
+}
+
+/// Computes instantaneous mark-to-mid base inventory fraction $f_{\text{base}}(t) \in [0, 1]$ (`REQ-STR-004`).
+#[inline]
+pub fn compute_base_inventory_fraction(balances: &BalanceSnapshot, mid_px: f64) -> f64 {
+    if !mid_px.is_finite() || mid_px <= 0.0 {
+        return 0.5;
+    }
+    let q_val = balances
+        .total_quote()
+        .map(|q| q.as_decimal().to_f64())
+        .unwrap_or(0.0);
+    let b_val = balances
+        .total_base()
+        .map(|b| b.as_decimal().to_f64() * mid_px)
+        .unwrap_or(0.0);
+    let total = q_val + b_val;
+    if !total.is_finite() || total <= 0.0 {
+        0.5
+    } else {
+        (b_val / total).clamp(0.0, 1.0)
+    }
+}
+
+/// Continuous bounded inventory skew $\text{skew}_t = -\kappa \cdot (f_{\text{base}}(t) - 0.5)$ (`REQ-STR-004`).
+#[inline]
+pub fn inventory_skew_ln(f_base: f64) -> f64 {
+    if !f_base.is_finite() {
+        return 0.0;
+    }
+    -INVENTORY_SKEW_KAPPA * (f_base.clamp(0.0, 1.0) - 0.5)
+}
+
+/// Computes raw analytical grid price $p_k^{\text{raw}}(t)$ using an explicit step $\Delta_{\text{eff}}$ and gap $g_t$ (`REQ-STR-004`).
+#[inline]
+pub fn raw_slot_price_with_step(
+    eff_center: f64,
+    slot_k: usize,
+    side: BarSide,
+    gap_ln: f64,
+    step_ln: f64,
+) -> f64 {
+    let u_k = ((slot_k as f64) - 99.5) * step_ln;
+    let offset = match side {
+        BarSide::Buy => u_k - gap_ln,
+        BarSide::Sell => u_k + gap_ln,
+    };
+    eff_center * offset.exp()
 }
 
 /// Computes raw analytical grid price $p_k^{\text{raw}}(t)$ including dynamic deadband half-spacing $g_t$:
 /// `Buy`: $M_t^{\text{eff}} \exp(u_k - g_t)$, `Sell`: $M_t^{\text{eff}} \exp(u_k + g_t)$ (`REQ-STR-004`).
 #[inline]
 pub fn raw_slot_price(eff_center: f64, slot_k: usize, side: BarSide, gap_ln: f64) -> f64 {
-    let u_k = ((slot_k as f64) - 99.5) * GRID_STEP_LN;
-    let offset = match side {
-        BarSide::Buy => u_k - gap_ln,
-        BarSide::Sell => u_k + gap_ln,
-    };
-    eff_center * offset.exp()
+    raw_slot_price_with_step(eff_center, slot_k, side, gap_ln, GRID_STEP_LN)
+}
+
+/// Contiguity-resilient raw prices for all 200 slots (`REQ-STR-004`, `AUD-008`).
+#[derive(Debug, Clone, Copy)]
+pub struct GridRawPrices {
+    /// Target raw analytical price per slot $k \in 0..200$.
+    pub prices: [f64; NB_BARS],
+    /// `true` iff $\exists\, k_b > k_s$ (`Buy` slot index above `Sell` slot index).
+    pub is_non_contiguous: bool,
+    /// Spread-adaptive effective step $\Delta_{\text{eff}}(t)$ used for pricing.
+    pub delta_eff_ln: f64,
+}
+
+/// Computes protected raw slot prices across all 200 slots, enforcing ordinal spread-safe bounds
+/// strictly below $\min(B_t, P_t e^{-\frac{1}{2}\delta_t})$ for `Buy` and strictly above
+/// $\max(A_t, P_t e^{+\frac{1}{2}\delta_t})$ for `Sell` whenever $k_b > k_s$ (`REQ-STR-004`, `AUD-008`).
+pub fn compute_grid_raw_prices(
+    slots: &GridSlots,
+    eff_center: f64,
+    deadband_ln: f64,
+    tick: &BookTick,
+) -> GridRawPrices {
+    let delta_eff_ln = effective_grid_step_ln(deadband_ln);
+    let g_t = deadband_half_gap_ln_with_step(deadband_ln, delta_eff_ln);
+    let mut prices = [0.0f64; NB_BARS];
+
+    let mut min_sell_k: Option<usize> = None;
+    let mut max_buy_k: Option<usize> = None;
+    for (k, slot) in slots.as_array().iter().enumerate() {
+        prices[k] = raw_slot_price_with_step(eff_center, k, slot.side, g_t, delta_eff_ln);
+        match slot.side {
+            BarSide::Sell => {
+                if min_sell_k.is_none() {
+                    min_sell_k = Some(k);
+                }
+            }
+            BarSide::Buy => {
+                max_buy_k = Some(k);
+            }
+        }
+    }
+
+    let is_non_contiguous = matches!((min_sell_k, max_buy_k), (Some(ks), Some(kb)) if kb > ks);
+    if is_non_contiguous {
+        let mid_px = tick.mid_f64();
+        let bid_f = tick.best_bid().as_decimal().to_f64();
+        let ask_f = tick.best_ask().as_decimal().to_f64();
+        let half_delta = if deadband_ln.is_finite() && deadband_ln > 0.0 {
+            0.5 * deadband_ln
+        } else {
+            0.0
+        };
+        let buy_outer_ceil = bid_f.min(mid_px * (-half_delta).exp());
+        let sell_outer_floor = ask_f.max(mid_px * half_delta.exp());
+
+        let mut r_buy = 0usize;
+        for k in (0..NB_BARS).rev() {
+            if slots.as_array()[k].side == BarSide::Buy {
+                let cap = buy_outer_ceil * (-((r_buy as f64) + 0.5) * delta_eff_ln).exp();
+                prices[k] = prices[k].min(cap);
+                r_buy += 1;
+            }
+        }
+
+        let mut r_sell = 0usize;
+        for (k, slot) in slots.as_array().iter().enumerate() {
+            if slot.side == BarSide::Sell {
+                let floor = sell_outer_floor * (((r_sell as f64) + 0.5) * delta_eff_ln).exp();
+                prices[k] = prices[k].max(floor);
+                r_sell += 1;
+            }
+        }
+    }
+
+    GridRawPrices {
+        prices,
+        is_non_contiguous,
+        delta_eff_ln,
+    }
 }
 
 /// Bijection-verified 200-slot virtual grid (`{bar_num}` is always a permutation of `1..=200`) (`REQ-STR-004`).
@@ -100,27 +240,30 @@ impl GridSlots {
         (buy_sum, sell_sum)
     }
 
-    /// Flips each filled slot's `BarSide` in-place, latches `pending_rearm = true`, records `last_fill_price`,
-    /// and re-sorts `Buy` and `Sell` bar-number pools ascending by log-distance from $P_t$ (`REQ-STR-009`).
-    pub fn apply_fills_and_reorder(
-        &mut self,
-        fills: &[ConfirmedFill],
-        mid_px: f64,
-        eff_center: f64,
-        deadband_ln: f64,
-    ) {
-        if fills.is_empty() {
-            return;
-        }
+    /// Flips each filled slot's `BarSide` in-place, latches `pending_rearm = true`, and records `last_fill_price` (`REQ-STR-009`).
+    pub fn apply_fills_flip_only(&mut self, fills: &[ConfirmedFill]) {
         for fill in fills {
             let k = fill.slot.as_usize();
             self.0[k].side = self.0[k].side.flip();
             self.0[k].pending_rearm = true;
             self.0[k].last_fill_price = Some(fill.price);
         }
+    }
 
-        let g_t = deadband_half_gap_ln(deadband_ln);
-        let ln_center_over_mid = (eff_center / mid_px).ln();
+    /// Re-sorts `Buy` and `Sell` bar-number pools ascending by log-distance from $P_t$ using
+    /// protected raw prices (`REQ-STR-009`, `AUD-013`).
+    pub fn reorder_side_pools_for_tick(
+        &mut self,
+        tick: &BookTick,
+        eff_center: f64,
+        deadband_ln: f64,
+    ) {
+        let mid_px = tick.mid_f64();
+        let grid_prices = compute_grid_raw_prices(self, eff_center, deadband_ln, tick);
+        self.reorder_pools_from_prices(mid_px, &grid_prices.prices);
+    }
+
+    fn reorder_pools_from_prices(&mut self, mid_px: f64, raw_prices: &[f64; NB_BARS]) {
         let default_bn = self.0[0].bar_num;
 
         let mut buy_nums = [default_bn; NB_BARS];
@@ -132,16 +275,14 @@ impl GridSlots {
         let mut n_sell = 0usize;
 
         for (k, slot) in self.0.iter().enumerate() {
-            let u_k = ((k as f64) - 99.5) * GRID_STEP_LN;
+            let dist = (raw_prices[k] / mid_px).ln().abs();
             match slot.side {
                 BarSide::Buy => {
-                    let dist = (ln_center_over_mid + u_k - g_t).abs();
                     buy_nums[n_buy] = slot.bar_num;
                     buy_indices[n_buy] = (dist, k);
                     n_buy += 1;
                 }
                 BarSide::Sell => {
-                    let dist = (ln_center_over_mid + u_k + g_t).abs();
                     sell_nums[n_sell] = slot.bar_num;
                     sell_indices[n_sell] = (dist, k);
                     n_sell += 1;
@@ -166,9 +307,95 @@ impl GridSlots {
         }
     }
 
+    /// Rebalances exhausted side slots (`AUD-009`) when one side has zero slots while its exploitable
+    /// balance exceeds `2 * min_quote_size`: reassigns the farthest non-active slot from the opposite
+    /// side without modifying `{1..=200}` bijection (`REQ-STR-008`, `REQ-STR-004`).
+    pub fn rebalance_exhausted_side(
+        &mut self,
+        active_mask: &ActiveSlotMask,
+        balances: &BalanceSnapshot,
+        tick: &BookTick,
+        rules: &PairRules,
+    ) -> Result<bool, EngineError> {
+        let mut buy_count = 0usize;
+        let mut sell_count = 0usize;
+        for slot in &self.0 {
+            match slot.side {
+                BarSide::Buy => buy_count += 1,
+                BarSide::Sell => sell_count += 1,
+            }
+        }
+
+        let two_min_quote = rules.min_quote_size.checked_add(rules.min_quote_size)?;
+        let total_quote = balances.total_quote()?;
+        let total_base = balances.total_base()?;
+        let base_quote_val = QuoteAmount::raw_notional(tick.best_bid(), total_base)?;
+
+        if sell_count == 0 && total_base >= rules.min_base_size && base_quote_val > two_min_quote {
+            // Reassign farthest inactive Buy slot (lowest slot index k) to Sell:
+            for (k, slot) in self.0.iter_mut().enumerate() {
+                let idx = SlotIdx::from_usize(k)?;
+                if slot.side == BarSide::Buy && !active_mask.is_active(idx) {
+                    slot.side = BarSide::Sell;
+                    slot.pending_rearm = false;
+                    slot.last_fill_price = None;
+                    return Ok(true);
+                }
+            }
+        } else if buy_count == 0 && total_quote > two_min_quote {
+            // Reassign farthest inactive Sell slot (highest slot index k) to Buy:
+            for k in (0..NB_BARS).rev() {
+                let idx = SlotIdx::from_usize(k)?;
+                if self.0[k].side == BarSide::Sell && !active_mask.is_active(idx) {
+                    self.0[k].side = BarSide::Buy;
+                    self.0[k].pending_rearm = false;
+                    self.0[k].last_fill_price = None;
+                    return Ok(true);
+                }
+            }
+        }
+
+        Ok(false)
+    }
+
+    /// Test helper to latch `pending_rearm` and `last_fill_price` on all `Sell` slots (`AUD-001`).
+    #[cfg(test)]
+    pub(crate) fn latch_all_sells_pending_rearm_for_test(&mut self, last_fill: Price) {
+        for slot in &mut self.0 {
+            if slot.side == BarSide::Sell {
+                slot.pending_rearm = true;
+                slot.last_fill_price = Some(last_fill);
+            }
+        }
+    }
+
+    /// Flips each filled slot's `BarSide` in-place, latches `pending_rearm = true`, records `last_fill_price`,
+    /// and re-sorts `Buy` and `Sell` bar-number pools ascending by log-distance from $P_t$ (`REQ-STR-009`).
+    pub fn apply_fills_and_reorder(
+        &mut self,
+        fills: &[ConfirmedFill],
+        mid_px: f64,
+        eff_center: f64,
+        deadband_ln: f64,
+    ) {
+        if fills.is_empty() {
+            return;
+        }
+        self.apply_fills_flip_only(fills);
+
+        let delta_eff = effective_grid_step_ln(deadband_ln);
+        let g_t = deadband_half_gap_ln_with_step(deadband_ln, delta_eff);
+        let mut raw_prices = [0.0f64; NB_BARS];
+        for (k, slot) in self.0.iter().enumerate() {
+            raw_prices[k] = raw_slot_price_with_step(eff_center, k, slot.side, g_t, delta_eff);
+        }
+        self.reorder_pools_from_prices(mid_px, &raw_prices);
+    }
+
     /// Clears `pending_rearm` on slots whose raw price clears $P_t$ by $\frac{1}{2}\delta_t$ on the passive
     /// side, whose snapped price satisfies `POST_ONLY` BBO bounds, and whose snapped price is strictly
-    /// non-losing vs `last_fill_price` (`p_sell > last_buy_fill` / `p_buy < last_sell_fill`) (`REQ-STR-009`).
+    /// non-losing vs `last_fill_price` (`p_sell > last_buy_fill` / `p_buy < last_sell_fill`) unless
+    /// deadlock recovery `unlock_buy` / `unlock_sell` (`> DEADLOCK_MAX_MID_DRIFT_LN`) is active (`REQ-STR-009`, `AUD-001`).
     pub fn update_rearm_gates(
         &mut self,
         tick: &BookTick,
@@ -177,39 +404,116 @@ impl GridSlots {
         eff_center: f64,
         rules: &PairRules,
     ) {
-        let g_t = deadband_half_gap_ln(deadband_ln);
+        self.update_rearm_gates_with_unlock(
+            tick,
+            mid_px,
+            deadband_ln,
+            eff_center,
+            rules,
+            false,
+            false,
+        );
+    }
+
+    /// Clears `pending_rearm` with explicit deadlock-unlock flags from `compute_skip_shift_with_context` (`REQ-STR-009`, `AUD-001`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_rearm_gates_with_unlock(
+        &mut self,
+        tick: &BookTick,
+        mid_px: f64,
+        deadband_ln: f64,
+        eff_center: f64,
+        rules: &PairRules,
+        unlock_buy: bool,
+        unlock_sell: bool,
+    ) {
+        let grid_prices = compute_grid_raw_prices(self, eff_center, deadband_ln, tick);
         let half_delta = 0.5 * deadband_ln;
         let buy_raw_ceil = mid_px * (-half_delta).exp();
         let sell_raw_floor = mid_px * half_delta.exp();
+
+        let mut has_non_rearm_buy = false;
+        let mut has_non_rearm_sell = false;
+        for slot in &self.0 {
+            if !slot.pending_rearm {
+                match slot.side {
+                    BarSide::Buy => has_non_rearm_buy = true,
+                    BarSide::Sell => has_non_rearm_sell = true,
+                }
+            }
+        }
 
         for (k, slot) in self.0.iter_mut().enumerate() {
             if !slot.pending_rearm {
                 continue;
             }
-            let raw_px = raw_slot_price(eff_center, k, slot.side, g_t);
+            let raw_px = grid_prices.prices[k];
             match slot.side {
                 BarSide::Buy => {
+                    let bypass_last_fill = unlock_buy
+                        && (!has_non_rearm_buy
+                            || slot.last_fill_price.is_some_and(|last_px| {
+                                (last_px.as_decimal().to_f64() / mid_px).ln().abs()
+                                    > DEADLOCK_MAX_MID_DRIFT_LN
+                            }));
                     if raw_px <= buy_raw_ceil
                         && let Ok(snap_px) =
                             Price::snap_from_raw_f64(raw_px, rules.price_step, RoundMode::Down)
                         && snap_px < tick.best_ask()
-                        && slot.last_fill_price.is_none_or(|last_px| snap_px < last_px)
+                        && (!grid_prices.is_non_contiguous || snap_px < tick.best_bid())
+                        && (bypass_last_fill
+                            || slot.last_fill_price.is_none_or(|last_px| snap_px < last_px))
                     {
                         slot.pending_rearm = false;
                     }
                 }
                 BarSide::Sell => {
+                    let bypass_last_fill = unlock_sell
+                        && (!has_non_rearm_sell
+                            || slot.last_fill_price.is_some_and(|last_px| {
+                                (last_px.as_decimal().to_f64() / mid_px).ln().abs()
+                                    > DEADLOCK_MAX_MID_DRIFT_LN
+                            }));
                     if raw_px >= sell_raw_floor
                         && let Ok(snap_px) =
                             Price::snap_from_raw_f64(raw_px, rules.price_step, RoundMode::Up)
                         && snap_px > tick.best_bid()
-                        && slot.last_fill_price.is_none_or(|last_px| snap_px > last_px)
+                        && (!grid_prices.is_non_contiguous || snap_px > tick.best_ask())
+                        && (bypass_last_fill
+                            || slot.last_fill_price.is_none_or(|last_px| snap_px > last_px))
                     {
                         slot.pending_rearm = false;
                     }
                 }
             }
         }
+    }
+}
+
+/// Inventory availability flags guiding bounded `pending_rearm` deadlock recovery (`REQ-STR-010`, `AUD-001`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SideInventoryContext {
+    /// `true` iff available quote balance can fund at least one minimum order.
+    pub can_quote_buy: bool,
+    /// `true` iff available base inventory can fund at least one minimum order.
+    pub can_quote_sell: bool,
+}
+
+impl SideInventoryContext {
+    /// Derives side inventory eligibility from `balances`, `tick`, and `rules` (`REQ-STR-008`, `REQ-STR-010`).
+    pub fn from_balances(
+        balances: &BalanceSnapshot,
+        tick: &BookTick,
+        rules: &PairRules,
+    ) -> Result<Self, EngineError> {
+        let total_quote = balances.total_quote()?;
+        let total_base = balances.total_base()?;
+        let base_quote_val = QuoteAmount::raw_notional(tick.best_bid(), total_base)?;
+        Ok(Self {
+            can_quote_buy: total_quote >= rules.min_quote_size,
+            can_quote_sell: total_base >= rules.min_base_size
+                && base_quote_val >= rules.min_quote_size,
+        })
     }
 }
 
@@ -224,6 +528,10 @@ pub struct SkipShiftOutcome {
     pub suppressed_non_contiguous: bool,
     /// `true` iff `MAX_SKIP_SHIFT_STEPS_PER_TICK` terminated the loop.
     pub hit_step_cap: bool,
+    /// `true` iff `Buy` deadlock stall recovery (`> DEADLOCK_MAX_MID_DRIFT_LN`) triggered.
+    pub deadlock_unlocked_buy: bool,
+    /// `true` iff `Sell` deadlock stall recovery (`> DEADLOCK_MAX_MID_DRIFT_LN`) triggered.
+    pub deadlock_unlocked_sell: bool,
 }
 
 /// Shifts $\text{shift}_t$ by $+\Delta$ while any non-active, non-rearming `Sell` bar has $p_k^{\text{raw}} < B_t$
@@ -236,35 +544,77 @@ pub fn compute_skip_shift(
     deadband_ln: f64,
     tick: &BookTick,
 ) -> SkipShiftOutcome {
+    compute_skip_shift_with_context(
+        slots,
+        active_mask,
+        anchor_m,
+        current_shift_ln,
+        deadband_ln,
+        tick,
+        SideInventoryContext::default(),
+    )
+}
+
+/// Deadlock-free skipped-order grid shift with inventory-aware `pending_rearm` unlock (`REQ-STR-010`, `AUD-001`, `AUD-008`).
+pub fn compute_skip_shift_with_context(
+    slots: &GridSlots,
+    active_mask: &ActiveSlotMask,
+    anchor_m: f64,
+    current_shift_ln: f64,
+    deadband_ln: f64,
+    tick: &BookTick,
+    inv_ctx: SideInventoryContext,
+) -> SkipShiftOutcome {
     let bid_f = tick.best_bid().as_decimal().to_f64();
     let ask_f = tick.best_ask().as_decimal().to_f64();
-    let g_t = deadband_half_gap_ln(deadband_ln);
+    let mid_px = tick.mid_f64();
+    let delta_eff = effective_grid_step_ln(deadband_ln);
+    let g_t = deadband_half_gap_ln_with_step(deadband_ln, delta_eff);
 
     let mut min_inactive_sell_k: Option<usize> = None;
     let mut max_inactive_buy_k: Option<usize> = None;
+    let mut min_any_inactive_sell_k: Option<usize> = None;
+    let mut max_any_inactive_buy_k: Option<usize> = None;
+    let mut min_any_sell_k: Option<usize> = None;
+    let mut max_any_buy_k: Option<usize> = None;
 
     for (k, slot) in slots.as_array().iter().enumerate() {
+        match slot.side {
+            BarSide::Sell => {
+                if min_any_sell_k.is_none() {
+                    min_any_sell_k = Some(k);
+                }
+            }
+            BarSide::Buy => {
+                max_any_buy_k = Some(k);
+            }
+        }
         let Ok(idx) = SlotIdx::from_usize(k) else {
             continue;
         };
-        // Exclude both active venue orders and freshly-flipped `pending_rearm` slots (`REQ-STR-010`).
-        if active_mask.is_active(idx) || slot.pending_rearm {
+        if active_mask.is_active(idx) {
             continue;
         }
         match slot.side {
             BarSide::Sell => {
-                if min_inactive_sell_k.is_none() {
+                if min_any_inactive_sell_k.is_none() {
+                    min_any_inactive_sell_k = Some(k);
+                }
+                if !slot.pending_rearm && min_inactive_sell_k.is_none() {
                     min_inactive_sell_k = Some(k);
                 }
             }
             BarSide::Buy => {
-                max_inactive_buy_k = Some(k);
+                max_any_inactive_buy_k = Some(k);
+                if !slot.pending_rearm {
+                    max_inactive_buy_k = Some(k);
+                }
             }
         }
     }
 
     let raw_price_at = |k: usize, side: BarSide, shift: f64| -> f64 {
-        let u_k = ((k as f64) - 99.5) * GRID_STEP_LN;
+        let u_k = ((k as f64) - 99.5) * delta_eff;
         let offset = match side {
             BarSide::Buy => shift + u_k - g_t,
             BarSide::Sell => shift + u_k + g_t,
@@ -272,18 +622,69 @@ pub fn compute_skip_shift(
         anchor_m * offset.exp()
     };
 
-    // Non-contiguous lag conflict guard (`REQ-STR-010`):
-    if let (Some(k_s), Some(k_b)) = (min_inactive_sell_k, max_inactive_buy_k)
+    let eff_center_cur = anchor_m * current_shift_ln.exp();
+    let center_drift = (mid_px / eff_center_cur).ln().abs();
+
+    // Determine whether either side is stalled on `pending_rearm` beyond `DEADLOCK_MAX_MID_DRIFT_LN` (`AUD-001`):
+    let deadlock_unlocked_sell = inv_ctx.can_quote_sell
+        && min_any_inactive_sell_k.is_some_and(|k_s| {
+            let best_sell_px = raw_price_at(k_s, BarSide::Sell, current_shift_ln);
+            let sell_lag_ln = (mid_px / best_sell_px).ln();
+            let non_rearm_missing_or_far = min_inactive_sell_k.is_none_or(|k_nr| {
+                (mid_px / raw_price_at(k_nr, BarSide::Sell, current_shift_ln)).ln()
+                    > DEADLOCK_MAX_MID_DRIFT_LN
+            });
+            non_rearm_missing_or_far
+                && (sell_lag_ln > DEADLOCK_MAX_MID_DRIFT_LN
+                    || center_drift > DEADLOCK_MAX_MID_DRIFT_LN)
+        });
+
+    let deadlock_unlocked_buy = inv_ctx.can_quote_buy
+        && max_any_inactive_buy_k.is_some_and(|k_b| {
+            let best_buy_px = raw_price_at(k_b, BarSide::Buy, current_shift_ln);
+            let buy_lag_ln = (best_buy_px / mid_px).ln();
+            let buy_below_lag_ln = (mid_px / best_buy_px).ln();
+            let non_rearm_missing_or_far = max_inactive_buy_k.is_none_or(|k_nr| {
+                (raw_price_at(k_nr, BarSide::Buy, current_shift_ln) / mid_px).ln()
+                    > DEADLOCK_MAX_MID_DRIFT_LN
+            });
+            non_rearm_missing_or_far
+                && (buy_lag_ln > DEADLOCK_MAX_MID_DRIFT_LN
+                    || buy_below_lag_ln > DEADLOCK_MAX_MID_DRIFT_LN
+                    || center_drift > DEADLOCK_MAX_MID_DRIFT_LN)
+        });
+
+    let eff_sell_k = if deadlock_unlocked_sell {
+        min_any_inactive_sell_k
+    } else {
+        min_inactive_sell_k
+    };
+    let eff_buy_k = if deadlock_unlocked_buy {
+        max_any_inactive_buy_k
+    } else {
+        max_inactive_buy_k
+    };
+
+    // Non-contiguous lag conflict guard (`REQ-STR-010`, `AUD-008`):
+    // When inverted slots cross BBO simultaneously, suppress if grid center is within deadlock bound;
+    // if center has drifted > DEADLOCK_MAX_MID_DRIFT_LN away from mid, shift unidirectionally toward mid.
+    let mut forced_dir: i8 = 0;
+    if let (Some(k_s), Some(k_b)) = (eff_sell_k, eff_buy_k)
         && k_b > k_s
         && raw_price_at(k_s, BarSide::Sell, current_shift_ln) < bid_f
         && raw_price_at(k_b, BarSide::Buy, current_shift_ln) > ask_f
     {
-        return SkipShiftOutcome {
-            steps_applied: 0,
-            new_shift_ln: current_shift_ln,
-            suppressed_non_contiguous: true,
-            hit_step_cap: false,
-        };
+        if center_drift <= DEADLOCK_MAX_MID_DRIFT_LN {
+            return SkipShiftOutcome {
+                steps_applied: 0,
+                new_shift_ln: current_shift_ln,
+                suppressed_non_contiguous: true,
+                hit_step_cap: false,
+                deadlock_unlocked_buy,
+                deadlock_unlocked_sell,
+            };
+        }
+        forced_dir = if eff_center_cur < mid_px { 1 } else { -1 };
     }
 
     let mut shift = current_shift_ln;
@@ -291,8 +692,12 @@ pub fn compute_skip_shift(
     let mut total_iters: usize = 0;
     let mut hit_cap = false;
 
-    if let Some(k_s) = min_inactive_sell_k {
-        while raw_price_at(k_s, BarSide::Sell, shift) < bid_f {
+    if forced_dir >= 0
+        && let Some(k_s) = eff_sell_k
+    {
+        while raw_price_at(k_s, BarSide::Sell, shift) < bid_f
+            && (forced_dir == 0 || anchor_m * shift.exp() < mid_px)
+        {
             if total_iters >= MAX_SKIP_SHIFT_STEPS_PER_TICK {
                 hit_cap = true;
                 break;
@@ -305,9 +710,12 @@ pub fn compute_skip_shift(
 
     if steps == 0
         && !hit_cap
-        && let Some(k_b) = max_inactive_buy_k
+        && forced_dir <= 0
+        && let Some(k_b) = eff_buy_k
     {
-        while raw_price_at(k_b, BarSide::Buy, shift) > ask_f {
+        while raw_price_at(k_b, BarSide::Buy, shift) > ask_f
+            && (forced_dir == 0 || anchor_m * shift.exp() > mid_px)
+        {
             if total_iters >= MAX_SKIP_SHIFT_STEPS_PER_TICK {
                 hit_cap = true;
                 break;
@@ -318,11 +726,45 @@ pub fn compute_skip_shift(
         }
     }
 
+    // If all slots are on one side (no eff_sell_k / eff_buy_k) or both sides are stuck behind mid
+    // beyond DEADLOCK_MAX_MID_DRIFT_LN, track grid boundary toward mid if center drifted > 150 bps.
+    if steps == 0 && !hit_cap && (deadlock_unlocked_sell || deadlock_unlocked_buy) {
+        if deadlock_unlocked_sell
+            && let Some(k_b) = max_any_buy_k
+            && (mid_px / raw_price_at(k_b, BarSide::Buy, shift)).ln() > DEADLOCK_MAX_MID_DRIFT_LN
+        {
+            while raw_price_at(k_b, BarSide::Buy, shift) < bid_f * (-delta_eff).exp() {
+                if total_iters >= MAX_SKIP_SHIFT_STEPS_PER_TICK {
+                    hit_cap = true;
+                    break;
+                }
+                total_iters += 1;
+                steps += 1;
+                shift = current_shift_ln + (steps as f64) * GRID_STEP_LN;
+            }
+        } else if deadlock_unlocked_buy
+            && let Some(k_s) = min_any_sell_k
+            && (raw_price_at(k_s, BarSide::Sell, shift) / mid_px).ln() > DEADLOCK_MAX_MID_DRIFT_LN
+        {
+            while raw_price_at(k_s, BarSide::Sell, shift) > ask_f * delta_eff.exp() {
+                if total_iters >= MAX_SKIP_SHIFT_STEPS_PER_TICK {
+                    hit_cap = true;
+                    break;
+                }
+                total_iters += 1;
+                steps -= 1;
+                shift = current_shift_ln + (steps as f64) * GRID_STEP_LN;
+            }
+        }
+    }
+
     SkipShiftOutcome {
         steps_applied: steps,
         new_shift_ln: shift,
         suppressed_non_contiguous: false,
         hit_step_cap: hit_cap,
+        deadlock_unlocked_buy,
+        deadlock_unlocked_sell,
     }
 }
 
@@ -349,7 +791,7 @@ pub fn compute_total_equity_quote(
     ))
 }
 
-/// Computes target quote notional $s_n = \max(\text{min\_quote\_size},\; \lfloor n \cdot c_t / 20\,100 \rfloor)$ at internal scale $\ge 8$ (`REQ-STR-008`).
+/// Computes target quote notional $s_n = \max(\text{ceil\_step}(1.05 \cdot \text{min\_quote\_size}),\; \lfloor n \cdot c_t / 20\,100 \rfloor)$ at internal scale $\ge 12$ (`REQ-STR-008`, `AUD-009`).
 pub fn target_bar_quote_notional(
     bar_num: BarNum,
     equity_c: QuoteAmount,
@@ -374,9 +816,9 @@ pub fn target_bar_quote_notional(
 }
 
 /// Computes up to `2` nearest eligible passive `QuoteIntent`s per side using triangular weights,
-/// downward `base_step` sizing, `quote_settle_step`-floored buy budget alignment (with `+1 base_step`
-/// eligibility lift for `min_quote_size` truncation), and dynamic deadband spacing $g_t$
-/// (`REQ-CFG-001`, `REQ-CFG-005`, `REQ-VEN-004`, `REQ-STR-004`, `REQ-STR-008`).
+/// `1.05x` head notional floor, downward `base_step` sizing, `quote_settle_step`-floored buy budget
+/// alignment (with `+1 base_step` eligibility lift), adaptive step $\Delta_{\text{eff}}(t)$, and
+/// non-contiguity ordinal rank bounds (`REQ-CFG-001`, `REQ-CFG-005`, `REQ-VEN-004`, `REQ-STR-004`, `REQ-STR-008`).
 pub fn select_desired_book(
     slots: &GridSlots,
     eff_center: f64,
@@ -385,10 +827,12 @@ pub fn select_desired_book(
     balances: &BalanceSnapshot,
     rules: &PairRules,
 ) -> Result<DesiredBook, EngineError> {
-    let g_t = deadband_half_gap_ln(deadband_ln);
+    let grid_prices = compute_grid_raw_prices(slots, eff_center, deadband_ln, tick);
     let mid_px = tick.mid_f64();
-    let ln_center_over_mid = (eff_center / mid_px).ln();
     let equity_c = compute_total_equity_quote(balances, tick)?;
+    let floor_quote = rules
+        .min_quote_size
+        .scale_bps_ceil_to_step(MIN_NOTIONAL_SAFETY_FACTOR_BPS, rules.quote_settle_step)?;
 
     let default_idx = match SlotIdx::from_usize(0) {
         Ok(i) => i,
@@ -408,25 +852,25 @@ pub fn select_desired_book(
             continue;
         }
         let slot_idx = SlotIdx::from_usize(k)?;
-        let u_k = ((k as f64) - 99.5) * GRID_STEP_LN;
-        let raw_px = raw_slot_price(eff_center, k, slot.side, g_t);
+        let raw_px = grid_prices.prices[k];
+        let dist = (raw_px / mid_px).ln().abs();
 
         match slot.side {
             BarSide::Buy => {
-                let dist = (ln_center_over_mid + u_k - g_t).abs();
                 if let Ok(snap_px) =
                     Price::snap_from_raw_f64(raw_px, rules.price_step, RoundMode::Down)
                     && snap_px < tick.best_ask()
+                    && (!grid_prices.is_non_contiguous || snap_px < tick.best_bid())
                 {
                     buy_cands[n_buy_cands] = (dist, slot_idx, slot.bar_num, snap_px);
                     n_buy_cands += 1;
                 }
             }
             BarSide::Sell => {
-                let dist = (ln_center_over_mid + u_k + g_t).abs();
                 if let Ok(snap_px) =
                     Price::snap_from_raw_f64(raw_px, rules.price_step, RoundMode::Up)
                     && snap_px > tick.best_bid()
+                    && (!grid_prices.is_non_contiguous || snap_px > tick.best_ask())
                 {
                     sell_cands[n_sell_cands] = (dist, slot_idx, slot.bar_num, snap_px);
                     n_sell_cands += 1;
@@ -451,12 +895,15 @@ pub fn select_desired_book(
 
     // Buy side capital-safe allocation (`REQ-STR-008`, `REQ-VEN-004`):
     let mut rem_quote = balances.total_quote()?;
+    let min_quote_ceil = rules
+        .min_quote_size
+        .quantize(rules.quote_settle_step, RoundMode::Up)?;
     let mut emitted_buys = 0usize;
     for &(_, slot_idx, bar_num, snap_px) in &buy_cands[..n_buy_cands] {
         if emitted_buys >= ACTIVE_ORDERS_PER_SIDE {
             break;
         }
-        let s_n = target_bar_quote_notional(bar_num, equity_c, rules.min_quote_size)?;
+        let s_n = target_bar_quote_notional(bar_num, equity_c, floor_quote)?;
         let budget = if s_n <= rem_quote { s_n } else { rem_quote };
         let mut q_buy = QuoteAmount::align_buy_base_down(
             budget,
@@ -465,7 +912,10 @@ pub fn select_desired_book(
             rules.quote_settle_step,
         )?;
         let mut notional = QuoteAmount::raw_notional(snap_px, q_buy)?;
-        if notional < rules.min_quote_size && s_n >= rules.min_quote_size {
+        if notional < rules.min_quote_size
+            && s_n >= rules.min_quote_size
+            && rem_quote >= min_quote_ceil
+        {
             let s_n_plus_tol = s_n.checked_add(rules.quote_settle_step)?;
             if let Ok(q_lifted) = q_buy.checked_add(rules.base_step) {
                 let lifted_notional = QuoteAmount::raw_notional(snap_px, q_lifted)?;
@@ -508,7 +958,7 @@ pub fn select_desired_book(
         if emitted_sells >= ACTIVE_ORDERS_PER_SIDE {
             break;
         }
-        let s_n = target_bar_quote_notional(bar_num, equity_c, rules.min_quote_size)?;
+        let s_n = target_bar_quote_notional(bar_num, equity_c, floor_quote)?;
         // q_raw = floor(s_n / (snap_px * base_step)) * base_step
         let step_notional = snap_px
             .as_decimal()
@@ -802,11 +1252,12 @@ mod tests {
             QuoteAmount::parse_wire("0.10").unwrap(),
         )
         .unwrap();
-        // Scenario A (`50/50` at `c_0 = 2120.50`): BarNum(1) sits on Buy side (nearest bar) and is emitted!
-        // Scenario B (slightly quote-heavy so S_target = 10_000): BarNum(1) sits on Sell side and is emitted!
+        // BarNum(1) boundary regression tests at c_0 = 2095 and c_0 = 2120.50 (`AUD-009`):
         for (q_str, b_str, expect_buy_bar1, expect_sell_bar1) in [
             ("1060.25", "0.82405838", true, false),
             ("1065.54", "0.81994684", false, true),
+            ("1047.50", "0.81414870", true, false),
+            ("1052.74", "0.81007601", false, true),
         ] {
             let bal_test = BalanceSnapshot {
                 free_quote: QuoteAmount::parse_wire(q_str).unwrap(),
@@ -863,5 +1314,146 @@ mod tests {
                 assert!(not >= avax_rules.min_quote_size);
             }
         }
+    }
+
+    #[test]
+    fn non_contiguous_grid_protects_bbo_and_prevents_self_crossing() {
+        let pair = TradingPair::try_new("SOL", "USD").unwrap();
+        let rules = PairRules::try_new(
+            pair,
+            Price::parse_wire("0.01").unwrap(),
+            QuoteAmount::parse_wire("0.01").unwrap(),
+            BaseQty::parse_wire("0.00000001").unwrap(),
+            BaseQty::parse_wire("0.00001").unwrap(),
+            QuoteAmount::parse_wire("0.10").unwrap(),
+        )
+        .unwrap();
+
+        let mut plan = StartupOptimizer::optimize(StartupInputs {
+            mid_p0: 1254.15,
+            anchor_m0: 1254.15,
+            deadband_0_ln: 0.00075,
+            quote_0: QuoteAmount::parse_wire("1500").unwrap(),
+            base_0: BaseQty::parse_wire("1.2").unwrap(),
+        })
+        .unwrap();
+
+        // Create non-contiguous hole like live 153408: k_b = 111 (Buy) > k_s = 107 (Sell)
+        plan.slots.0[107].side = BarSide::Sell;
+        plan.slots.0[107].pending_rearm = false;
+        plan.slots.0[111].side = BarSide::Buy;
+        plan.slots.0[111].pending_rearm = false;
+
+        let tick = BookTick::try_new(
+            TsMs::from_millis(10_000),
+            Price::parse_wire("1253.68").unwrap(),
+            Price::parse_wire("1254.62").unwrap(),
+        )
+        .unwrap(); // 7.5 bps spread
+        let deadband_ln = 0.00075;
+        assert!((effective_grid_step_ln(deadband_ln) - 0.0001875).abs() < 1e-12);
+
+        let raw = compute_grid_raw_prices(&plan.slots, 1254.15, deadband_ln, &tick);
+        assert!(raw.is_non_contiguous);
+
+        let balances = BalanceSnapshot {
+            free_quote: QuoteAmount::parse_wire("1500").unwrap(),
+            reserved_quote: QuoteAmount::ZERO,
+            free_base: BaseQty::parse_wire("1.2").unwrap(),
+            reserved_base: BaseQty::ZERO,
+        };
+        let desired =
+            select_desired_book(&plan.slots, 1254.15, deadband_ln, &tick, &balances, &rules)
+                .unwrap();
+
+        assert_eq!(desired.buys.iter().flatten().count(), 2);
+        assert_eq!(desired.sells.iter().flatten().count(), 2);
+
+        let max_buy = desired
+            .buys
+            .iter()
+            .flatten()
+            .map(|q| q.price)
+            .max()
+            .unwrap();
+        let min_sell = desired
+            .sells
+            .iter()
+            .flatten()
+            .map(|q| q.price)
+            .min()
+            .unwrap();
+        assert!(
+            max_buy < tick.best_bid(),
+            "buy {max_buy} >= bid {}",
+            tick.best_bid()
+        );
+        assert!(
+            min_sell > tick.best_ask(),
+            "sell {min_sell} <= ask {}",
+            tick.best_ask()
+        );
+        assert!(max_buy < min_sell);
+    }
+
+    #[test]
+    fn rebalance_exhausted_side_restores_quoting_and_preserves_bijection() {
+        let pair = TradingPair::try_new("SOL", "USD").unwrap();
+        let rules = PairRules::try_new(
+            pair,
+            Price::parse_wire("0.01").unwrap(),
+            QuoteAmount::parse_wire("0.01").unwrap(),
+            BaseQty::parse_wire("0.00000001").unwrap(),
+            BaseQty::parse_wire("0.00001").unwrap(),
+            QuoteAmount::parse_wire("0.10").unwrap(),
+        )
+        .unwrap();
+
+        let mut plan = StartupOptimizer::optimize(StartupInputs {
+            mid_p0: 1222.0,
+            anchor_m0: 1222.0,
+            deadband_0_ln: 0.0006,
+            quote_0: QuoteAmount::parse_wire("2044.25").unwrap(),
+            base_0: BaseQty::parse_wire("0.03753905").unwrap(),
+        })
+        .unwrap();
+
+        // Force all slots to Buy (0 Sell slots) while base inventory > 2 * min_quote_size
+        for s in &mut plan.slots.0 {
+            s.side = BarSide::Buy;
+            s.pending_rearm = false;
+        }
+        let tick = BookTick::try_new(
+            TsMs::from_millis(20_000),
+            Price::parse_wire("1221.90").unwrap(),
+            Price::parse_wire("1222.60").unwrap(),
+        )
+        .unwrap();
+        let bal = BalanceSnapshot {
+            free_quote: QuoteAmount::parse_wire("2044.25").unwrap(),
+            reserved_quote: QuoteAmount::ZERO,
+            free_base: BaseQty::parse_wire("0.03753905").unwrap(),
+            reserved_base: BaseQty::ZERO,
+        };
+        let mask = ActiveSlotMask::empty();
+        assert!(
+            plan.slots
+                .rebalance_exhausted_side(&mask, &bal, &tick, &rules)
+                .unwrap()
+        );
+        assert!(plan.slots.verify_bijection());
+        assert_eq!(
+            plan.slots
+                .as_array()
+                .iter()
+                .filter(|s| s.side == BarSide::Sell)
+                .count(),
+            1
+        );
+
+        let desired =
+            select_desired_book(&plan.slots, 1222.25, 0.0006, &tick, &bal, &rules).unwrap();
+        assert_eq!(desired.sells.iter().flatten().count(), 1);
+        assert!(desired.sells[0].unwrap().price > tick.best_ask());
     }
 }

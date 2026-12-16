@@ -56,7 +56,10 @@ fn main() -> ExitCode {
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        return ExitCode::SUCCESS;
+        eprintln!(
+            "usage: revx-mm-bot <sim|live> [options]\nerror: missing subcommand (expected `sim` or `live`)"
+        );
+        return ExitCode::FAILURE;
     }
 
     let explicit_env = extract_explicit_env_file(&args);
