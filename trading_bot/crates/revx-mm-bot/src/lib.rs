@@ -13,6 +13,9 @@
 //! - `sim`: Offline `market_data_v1` `StrictCross` replay simulator and 50/50 static benchmark (`REQ-SIM-001..003`, `REQ-EVAL-001..003`).
 //! - `live`: `VenuePort`, `RevxVenueAdapter`, and non-blocking `LiveRunner` (`REQ-VEN-001..007`, `REQ-EXEC-001..005`).
 
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 pub mod config;
 pub mod core;
 pub mod domain;
