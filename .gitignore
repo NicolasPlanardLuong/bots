@@ -17,6 +17,9 @@
 **/logs/
 *.log
 
+# Empirical observation captures
+/data/
+
 # OS & editor artifacts
 .DS_Store
 *.swp

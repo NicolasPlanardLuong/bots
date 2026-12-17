@@ -2,7 +2,7 @@
 
 - **Repository:** `/home/nicolas/titan-repos/trading_bot` (NFSv4.2 -> `/srv/titan/repos/trading_bot` on `titan`, `riscv64gc` sans RVV)
 - **HEAD:** `a004ade` (`docs(spec): finalize Phase 1 foundations and metrology spec`)
-- **Git state:** Uncommitted working tree (`ARCHITECTURE.md` created + `docs/STATE.md` sync)
+- **Git state:** Uncommitted working tree (`ARCHITECTURE.md` + Lot 3A : `.gitignore`, `Cargo.lock`, `crates/domain/`, `docs/STATE.md`)
 - **Snapshot date:** `2026-12-17`
 
 ## 1. Topology
@@ -14,8 +14,10 @@
 ├── SPEC.md                            [ACTIF — Phase 1 verrouillée APPROVE (205 lignes, 45 REQ-*)]
 ├── Cargo.toml / Cargo.lock            [ACTIF]
 ├── deny.toml / justfile               [ACTIF]
-├── .env.example / .gitignore          [ACTIF]
-├── crates/revx-client/                [GELÉ] (Cargo.toml, src/{client,error,lib,types}.rs, tests/{client,live}.rs)
+├── .env.example / .gitignore          [ACTIF — inclut /data/]
+├── crates/
+│   ├── domain/                        [ACTIF — Lot 3A] (Cargo.toml, src/{lib,error,u256,decimal,pair,rules,record}.rs)
+│   └── revx-client/                   [GELÉ] (Cargo.toml, src/{client,error,lib,types}.rs, tests/{client,live}.rs)
 └── docs/
     ├── revx-client.md                 [GELÉ] (349 lignes)
     └── STATE.md                       [ACTIF]
@@ -24,7 +26,7 @@
 
 ## 2. Tooling & Manifests
 - **`Cargo.toml`:** `[workspace]` with `resolver = "3"`, `members = ["crates/*"]`, `edition = "2024"`, `[workspace.lints.rust] unsafe_code = "forbid"`.
-- **`Cargo.lock`:** 199 locked packages (`[[package]]`).
+- **`Cargo.lock`:** 200 locked packages (`[[package]]` : 199 initiaux + paquet local `domain v0.1.0`, 0 crate externe ajoutée).
 - **`deny.toml`:** v2 advisories & licenses (`Apache-2.0`, `BSD-3-Clause`, `CDLA-Permissive-2.0`, `ISC`, `MIT`, `Unicode-3.0`), `[[licenses.clarify]]` on `revx-client` (`MIT`, `license-files = []`), bans (`multiple-versions = "allow"`, `wildcards = "allow"`), sources (`crates.io-index` only; `unknown-registry = "deny"`, `unknown-git = "deny"`).
 - **`justfile` recipes (routed to `titan` with shared `CARGO_TARGET_DIR` & `sccache`):**
 
@@ -41,9 +43,10 @@
 | `ci` / `security` | `check-secrets fmt clippy test` / `deny audit` |
 
 ## 3. Crates & Modules
+- `crates/domain` (`domain = "0.1.0"`, `edition = "2024"`, `license = "MIT"`, `default = []`, optionnel `serde = ["dep:serde"]`): primitives exactes `U256` pur `std`, `FixedDecimal` (`scale <= 28`, normalisation canonique), `TradingPair`, `PairRules` (`quantize_*`, `validate_order_bounds`), et contrat NDJSON `RecordEnvelope` / `ObservationRecord` (`SCHEMA_VERSION = 1`, 7 variantes).
 - `crates/revx-client` (`revx-client = "0.1.0"`, `edition = "2024"`, `[GELÉ]`): Revolut X REST client (`src/{lib,client,error,types}.rs`), mock/unit tests (`tests/client.rs`), and `#[ignore]` live tests (`tests/live.rs`).
 - `docs/revx-client.md` (`[GELÉ]`): Authoritative Revolut X REST API contract, error classification, `ClientOrderId` / `replace_order` / HTTP `429` invariants.
-- No bot crate implemented yet (scheduled for Phase 1+).
+- `crates/observer` and `crates/diagnostics` not yet implemented (Lots 3B & 3C).
 
 ## 4. Active Decisions
 - **Single-bot multi-subaccount:** One bot binary under `crates/`, instantiated per subaccount via `--env-file` / `Client::from_env_file`; credentials remain external in `../local_bots/`.
@@ -54,8 +57,9 @@
 ## 5. Last Validation
 - **2026-12-17 (prior reorganization session):** `just ci` and `just security` passed on `titan` after workspace reorganization (not re-run since; no Rust source, `Cargo.*`, or `justfile` files changed).
 - **2026-12-17 (Phase 1 SPEC consolidée) :** `SPEC.md` committé dans `a004ade` (`205` lignes, `45` `REQ-*` uniques, `0` doublon).
-- **2026-12-17 (`ARCHITECTURE.md`) :** Plan d'implémentation Phase 3 rédigé (`7` sections, couverture `45/45` `REQ-*`, budget RAM `diagnostics` `< 320 MiB` pire cas vs plafond `512 MiB`, découpage en lots `3A`/`3B`/`3C`) ; `just check-frozen` et `just check-secrets` validés (`exit 0`).
+- **2026-12-17 (`ARCHITECTURE.md`) :** Plan d'implémentation Phase 3 rédigé (`7` sections, couverture `45/45` `REQ-*`, budget RAM `diagnostics` `< 320 MiB` pire cas vs plafond `512 MiB`, découpage en lots `3A`/`3B`/`3C`).
+- **2026-12-17 (Lot 3A `crates/domain` sur `titan`) :** `just ci` (`24` tests workspace passés : `14` `domain` + `10` `revx-client`, `2` `#[ignore]` live skippés), `just security` (`cargo deny check` + `cargo audit` sur `200` paquets, `exit 0`), `just check-frozen` (`exit 0`), `cargo tree -p domain --no-default-features --edges normal` (`domain v0.1.0` seul), `domain --no-default-features` (`14/14` passés), et `domain --all-features` (`15/15` passés dont round-trip JSON des 7 variantes NDJSON).
 
 ## 6. Tasks & Next Step
-- **Current:** `ARCHITECTURE.md` rédigé et aligné 100 % sur `SPEC.md` (`45/45` `REQ-*`), prêt pour validation / démarrage Phase 3.
-- **Next step:** Implémentation incrémentale Phase 3 — **Lot 3A** (`crates/domain` + `/data/` dans `.gitignore`) suivi de `just ci`, `just security`, `just check-frozen` et `cargo test -p domain --no-default-features` sur `titan`.
+- **Current:** Lot 3A (`crates/domain` + `/data/` dans `.gitignore`) implémenté et validé sur `titan`.
+- **Next step:** Revue adversariale Phase 4 du Lot 3A, puis commit atomique du Lot 3A avant démarrage du Lot 3B (`crates/observer`).
