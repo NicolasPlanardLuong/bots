@@ -1,8 +1,8 @@
 # `trading_bot` — Project State Snapshot
 
 - **Repository:** `/home/nicolas/titan-repos/trading_bot` (NFSv4.2 -> `/srv/titan/repos/trading_bot` on `titan`, `riscv64gc` sans RVV)
-- **HEAD:** `0138a16` (`feat(revx-client): import frozen Revolut X client, guide, and dataset manifest`)
-- **Git state:** Uncommitted working tree (`SPEC.md` révisé + `docs/STATE.md` sync; prior workspace reorganization/governance changes)
+- **HEAD:** `a004ade` (`docs(spec): finalize Phase 1 foundations and metrology spec`)
+- **Git state:** Uncommitted working tree (`ARCHITECTURE.md` created + `docs/STATE.md` sync)
 - **Snapshot date:** `2026-12-17`
 
 ## 1. Topology
@@ -10,7 +10,8 @@
 .
 ├── .agents/agents/executor/agent.md   [ACTIF]
 ├── AGENTS.md                          [ACTIF]
-├── SPEC.md                            [ACTIF — Phase 1 consolidée (205 lignes, 45 REQ-*, 7 constats Phase 2 résolus)]
+├── ARCHITECTURE.md                    [ACTIF — Plan Phase 3 (7 sections, 45/45 REQ-*, RAM < 512 MiB)]
+├── SPEC.md                            [ACTIF — Phase 1 verrouillée APPROVE (205 lignes, 45 REQ-*)]
 ├── Cargo.toml / Cargo.lock            [ACTIF]
 ├── deny.toml / justfile               [ACTIF]
 ├── .env.example / .gitignore          [ACTIF]
@@ -52,8 +53,9 @@
 
 ## 5. Last Validation
 - **2026-12-17 (prior reorganization session):** `just ci` and `just security` passed on `titan` after workspace reorganization (not re-run since; no Rust source, `Cargo.*`, or `justfile` files changed).
-- **2026-12-17 (Phase 1 SPEC consolidée après contre-audit Phase 2) :** `SPEC.md` mis à jour (`205` lignes, `45` `REQ-*` uniques, `0` doublon) résolvant les `7` constats (`tokio/signal` -> `signal-hook-registry`, tests `pairs()` JSON côté `observer`, garde disque `df -Pk`, formules causales/signe/borne `REQ-DIA-010`, projection scalaire `< 512 MiB`, garde `end_date >= start_date`, cas limites `checked_mul`/`n < 2`) ; `just check-frozen` et `just check-secrets` passés (`exit 0`).
+- **2026-12-17 (Phase 1 SPEC consolidée) :** `SPEC.md` committé dans `a004ade` (`205` lignes, `45` `REQ-*` uniques, `0` doublon).
+- **2026-12-17 (`ARCHITECTURE.md`) :** Plan d'implémentation Phase 3 rédigé (`7` sections, couverture `45/45` `REQ-*`, budget RAM `diagnostics` `< 320 MiB` pire cas vs plafond `512 MiB`, découpage en lots `3A`/`3B`/`3C`) ; `just check-frozen` et `just check-secrets` validés (`exit 0`).
 
 ## 6. Tasks & Next Step
-- **Current:** `SPEC.md` (Phase 1 — Fondations & Métrologie empirique : `crates/domain`, `crates/observer`, `crates/diagnostics`) consolidé après contre-audit Phase 2, prêt pour validation finale `APPROVE`.
-- **Next step:** Validation finale `APPROVE` de `SPEC.md`, puis rédaction d'`ARCHITECTURE.md` avant toute implémentation Rust Phase 3.
+- **Current:** `ARCHITECTURE.md` rédigé et aligné 100 % sur `SPEC.md` (`45/45` `REQ-*`), prêt pour validation / démarrage Phase 3.
+- **Next step:** Implémentation incrémentale Phase 3 — **Lot 3A** (`crates/domain` + `/data/` dans `.gitignore`) suivi de `just ci`, `just security`, `just check-frozen` et `cargo test -p domain --no-default-features` sur `titan`.
