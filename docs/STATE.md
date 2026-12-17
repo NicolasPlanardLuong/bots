@@ -2,7 +2,7 @@
 
 - **Repository:** `/home/nicolas/titan-repos/trading_bot` (NFSv4.2 -> `/srv/titan/repos/trading_bot` on `titan`, `riscv64gc` sans RVV)
 - **HEAD:** `0138a16` (`feat(revx-client): import frozen Revolut X client, guide, and dataset manifest`)
-- **Git state:** Uncommitted working tree (workspace reorganization + `executor` agent + `AGENTS.md`/`docs/STATE.md`)
+- **Git state:** Uncommitted working tree (`SPEC.md` révisé + `docs/STATE.md` sync; prior workspace reorganization/governance changes)
 - **Snapshot date:** `2026-12-17`
 
 ## 1. Topology
@@ -10,6 +10,7 @@
 .
 ├── .agents/agents/executor/agent.md   [ACTIF]
 ├── AGENTS.md                          [ACTIF]
+├── SPEC.md                            [ACTIF — Phase 1 consolidée (205 lignes, 45 REQ-*, 7 constats Phase 2 résolus)]
 ├── Cargo.toml / Cargo.lock            [ACTIF]
 ├── deny.toml / justfile               [ACTIF]
 ├── .env.example / .gitignore          [ACTIF]
@@ -51,8 +52,8 @@
 
 ## 5. Last Validation
 - **2026-12-17 (prior reorganization session):** `just ci` and `just security` passed on `titan` after workspace reorganization (not re-run since; no Rust source, `Cargo.*`, or `justfile` files changed).
-- **2026-12-17 (current session):** `just check-frozen` and `just check-secrets` passed (`exit 0`); `agy agents` verified `executor` as sole agent; structural & obsolete-reference gates passed.
+- **2026-12-17 (Phase 1 SPEC consolidée après contre-audit Phase 2) :** `SPEC.md` mis à jour (`205` lignes, `45` `REQ-*` uniques, `0` doublon) résolvant les `7` constats (`tokio/signal` -> `signal-hook-registry`, tests `pairs()` JSON côté `observer`, garde disque `df -Pk`, formules causales/signe/borne `REQ-DIA-010`, projection scalaire `< 512 MiB`, garde `end_date >= start_date`, cas limites `checked_mul`/`n < 2`) ; `just check-frozen` et `just check-secrets` passés (`exit 0`).
 
 ## 6. Tasks & Next Step
-- **Current (working tree):** Ready to commit the workspace reorganization, `executor` agent switch, and `AGENTS.md`/`docs/STATE.md` sync in 2 atomic commits.
-- **Next step:** Execute the 2 proposed atomic commits, then begin **Phase 1** (`SPEC.md` for the trading bot).
+- **Current:** `SPEC.md` (Phase 1 — Fondations & Métrologie empirique : `crates/domain`, `crates/observer`, `crates/diagnostics`) consolidé après contre-audit Phase 2, prêt pour validation finale `APPROVE`.
+- **Next step:** Validation finale `APPROVE` de `SPEC.md`, puis rédaction d'`ARCHITECTURE.md` avant toute implémentation Rust Phase 3.
