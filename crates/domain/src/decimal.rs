@@ -349,6 +349,38 @@ impl FixedDecimal {
         let (_, rem) = U256::div_rem_u256(a, b)?;
         Ok(rem.is_zero())
     }
+
+    /// Compare exactement `self * rhs` à `target` via `U256` sans matérialiser le produit en `FixedDecimal` (`REQ-RSK-010`).
+    /// Évite `ScaleOverflow` lorsque `self.scale() + rhs.scale() > MAX_DECIMAL_SCALE`.
+    /// Retourne `Err(DomainError::Overflow)` si le réalignement de `target` dépasse 256 bits (repli fail-closed côté appelant).
+    pub fn cmp_mul(self, rhs: Self, target: Self) -> Result<Ordering, DomainError> {
+        if self.is_zero() || rhs.is_zero() {
+            return Ok(Self::ZERO.cmp(&target));
+        }
+        if target.is_zero() {
+            return Ok(Ordering::Greater);
+        }
+        let prod = U256::mul_u128(self.mantissa, rhs.mantissa); // ne déborde jamais (< 2^256)
+        let prod_scale = u32::from(self.scale) + u32::from(rhs.scale); // 0..=56
+        let target_val = U256::from_u128(target.mantissa);
+        let target_scale = u32::from(target.scale); // 0..=28
+
+        if target_scale > prod_scale {
+            // Si prod > target_val, alors prod * 10^diff > target_val (diff >= 1).
+            if prod > target_val {
+                return Ok(Ordering::Greater);
+            }
+            // Ici prod <= target_val < 2^128 et diff <= 28 => prod * 10^diff < 2^222 < 2^256.
+            let pow = U256::pow10(target_scale - prod_scale)?;
+            let scaled_prod = prod.checked_mul_u256(pow)?;
+            Ok(scaled_prod.cmp(&target_val))
+        } else {
+            let diff = prod_scale - target_scale; // 0..=56 (<= 77, U256::pow10 ne déborde pas)
+            let pow = U256::pow10(diff)?;
+            let scaled_target = target_val.checked_mul_u256(pow)?;
+            Ok(prod.cmp(&scaled_target))
+        }
+    }
 }
 
 impl fmt::Display for FixedDecimal {
@@ -632,5 +664,138 @@ mod tests {
 
         let approx = FixedDecimal::parse("123.45").unwrap().to_f64_approx();
         assert!((approx - 123.45).abs() < 1e-12);
+    }
+
+    #[test]
+    fn cmp_mul_zeros_and_exact_comparisons() {
+        let zero = FixedDecimal::ZERO;
+        let one = FixedDecimal::parse("1").unwrap();
+        let tiny = FixedDecimal::from_parts(1, MAX_DECIMAL_SCALE).unwrap();
+        let a = FixedDecimal::parse("1.5").unwrap();
+        let b = FixedDecimal::parse("2.0").unwrap();
+
+        // Zeros
+        assert_eq!(zero.cmp_mul(zero, zero), Ok(Ordering::Equal));
+        assert_eq!(zero.cmp_mul(a, zero), Ok(Ordering::Equal));
+        assert_eq!(b.cmp_mul(zero, zero), Ok(Ordering::Equal));
+        assert_eq!(zero.cmp_mul(a, tiny), Ok(Ordering::Less));
+        assert_eq!(b.cmp_mul(zero, one), Ok(Ordering::Less));
+        assert_eq!(tiny.cmp_mul(tiny, zero), Ok(Ordering::Greater));
+
+        // Exact equality & inequality (target_scale <= prod_scale)
+        assert_eq!(
+            a.cmp_mul(b, FixedDecimal::parse("3").unwrap()),
+            Ok(Ordering::Equal)
+        );
+        assert_eq!(
+            a.cmp_mul(b, FixedDecimal::parse("3.00000001").unwrap()),
+            Ok(Ordering::Less)
+        );
+        assert_eq!(
+            a.cmp_mul(b, FixedDecimal::parse("2.99999999").unwrap()),
+            Ok(Ordering::Greater)
+        );
+        assert_eq!(
+            FixedDecimal::parse("0.1").unwrap().cmp_mul(
+                FixedDecimal::parse("0.2").unwrap(),
+                FixedDecimal::parse("0.02").unwrap()
+            ),
+            Ok(Ordering::Equal)
+        );
+
+        // target_scale > prod_scale: both shortcut (prod > target_val) and scaled_prod paths
+        let thousand = FixedDecimal::parse("1000").unwrap();
+        assert_eq!(thousand.cmp_mul(thousand, tiny), Ok(Ordering::Greater));
+
+        let hundred = FixedDecimal::parse("100").unwrap();
+        let hundred_and_one = FixedDecimal::parse("101").unwrap();
+        let hundred_eps = FixedDecimal::from_parts(100 * 10u128.pow(28) + 1, 28).unwrap();
+        assert_eq!(hundred.cmp_mul(one, hundred_eps), Ok(Ordering::Less));
+        assert_eq!(
+            hundred_and_one.cmp_mul(one, hundred_eps),
+            Ok(Ordering::Greater)
+        );
+    }
+
+    #[test]
+    fn cmp_mul_asymmetric_scales_beyond_28_without_scale_overflow() {
+        // 5^28 * 2^28 * 10^(-56) == 10^(-28), where both operands are canonical scale 28.
+        let five_28 = FixedDecimal::from_parts(5u128.pow(28), 28).unwrap();
+        let two_28 = FixedDecimal::from_parts(2u128.pow(28), 28).unwrap();
+        let target = FixedDecimal::from_parts(1, 28).unwrap();
+        assert_eq!(five_28.scale(), 28);
+        assert_eq!(two_28.scale(), 28);
+        assert_eq!(five_28.checked_mul(two_28), Ok(target));
+        assert_eq!(five_28.cmp_mul(two_28, target), Ok(Ordering::Equal));
+
+        // Non-normalizable scale 56 products fail checked_mul with ScaleOverflow,
+        // while cmp_mul remains exact in U256.
+        let five_28_plus = FixedDecimal::from_parts(5u128.pow(28) + 1, 28).unwrap();
+        let five_28_minus = FixedDecimal::from_parts(5u128.pow(28) - 1, 28).unwrap();
+        assert_eq!(
+            five_28_plus.checked_mul(two_28),
+            Err(DomainError::ScaleOverflow)
+        );
+        assert_eq!(
+            five_28_minus.checked_mul(two_28),
+            Err(DomainError::ScaleOverflow)
+        );
+        assert_eq!(five_28_plus.cmp_mul(two_28, target), Ok(Ordering::Greater));
+        assert_eq!(five_28_minus.cmp_mul(two_28, target), Ok(Ordering::Less));
+
+        // Asymmetric scales: 1e-28 * (10^26 + 0.1) = 0.01 + 1e-29 (prod_scale = 29).
+        let tiny = FixedDecimal::from_parts(1, 28).unwrap();
+        let big_asym = FixedDecimal::from_parts(10u128.pow(27) + 1, 1).unwrap();
+        let low = FixedDecimal::parse("0.01").unwrap();
+        let high = FixedDecimal::from_parts(10u128.pow(26) + 1, 28).unwrap();
+        assert_eq!(tiny.checked_mul(big_asym), Err(DomainError::ScaleOverflow));
+        assert_eq!(tiny.cmp_mul(big_asym, low), Ok(Ordering::Greater));
+        assert_eq!(tiny.cmp_mul(big_asym, high), Ok(Ordering::Less));
+
+        // 3e-20 * 7e-20 = 2.1e-39 (raw scale 40).
+        let p1 = FixedDecimal::from_parts(3, 20).unwrap();
+        let p2 = FixedDecimal::from_parts(7, 20).unwrap();
+        assert_eq!(p1.checked_mul(p2), Err(DomainError::ScaleOverflow));
+        assert_eq!(p1.cmp_mul(p2, tiny), Ok(Ordering::Less));
+        assert_eq!(p1.cmp_mul(p2, FixedDecimal::ZERO), Ok(Ordering::Greater));
+    }
+
+    #[test]
+    fn cmp_mul_large_products_near_u128_max_and_u256_overflow() {
+        let max = FixedDecimal::from_parts(u128::MAX, 0).unwrap();
+        let max_minus_1 = FixedDecimal::from_parts(u128::MAX - 1, 0).unwrap();
+        let one = FixedDecimal::from_parts(1, 0).unwrap();
+        let two = FixedDecimal::from_parts(2, 0).unwrap();
+        let ten = FixedDecimal::from_parts(10, 0).unwrap();
+
+        assert_eq!(max.cmp_mul(one, max), Ok(Ordering::Equal));
+        assert_eq!(max.cmp_mul(one, max_minus_1), Ok(Ordering::Greater));
+        assert_eq!(max.checked_mul(two), Err(DomainError::Overflow));
+        assert_eq!(max.cmp_mul(two, max), Ok(Ordering::Greater));
+        assert_eq!(max.cmp_mul(max, max), Ok(Ordering::Greater));
+
+        let max_div_10 = FixedDecimal::from_parts(u128::MAX, 1).unwrap();
+        assert_eq!(max_div_10.cmp_mul(ten, max), Ok(Ordering::Equal));
+
+        // Both operands at u128::MAX and scale 28 -> prod ~= 1.1579e77 (fits U256).
+        let max_s28 = FixedDecimal::from_parts(u128::MAX, 28).unwrap();
+        assert_eq!(max_s28.cmp_mul(max_s28, one), Ok(Ordering::Greater));
+        assert_eq!(max_s28.cmp_mul(max_s28, max_s28), Ok(Ordering::Greater));
+
+        // U256 overflow when scaling target up by 10^(prod_scale - target_scale):
+        // u128::MAX * 10^56 ~= 3.4e94 > 2^256 - 1 ~= 1.1579e77.
+        let tiny = FixedDecimal::from_parts(1, 28).unwrap();
+        assert_eq!(tiny.cmp_mul(tiny, max), Err(DomainError::Overflow));
+        assert!(!tiny.cmp_mul(tiny, max).is_ok_and(Ordering::is_le));
+        assert!(!tiny.cmp_mul(tiny, max).is_ok_and(Ordering::is_ge));
+
+        // Tight boundary at diff = 56: 10^21 * 10^56 = 10^77 < 2^256 - 1 < 10^78 = 10^22 * 10^56.
+        let fits_target = FixedDecimal::from_parts(10u128.pow(21), 0).unwrap();
+        let overflows_target = FixedDecimal::from_parts(10u128.pow(22), 0).unwrap();
+        assert_eq!(tiny.cmp_mul(tiny, fits_target), Ok(Ordering::Less));
+        assert_eq!(
+            tiny.cmp_mul(tiny, overflows_target),
+            Err(DomainError::Overflow)
+        );
     }
 }

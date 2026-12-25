@@ -1,102 +1,12 @@
-//! Classification `revx_client::Error` et rédaction stricte sans fuite de secrets ni chemins (`REQ-OBS-008`, `REQ-OBS-009`).
+//! Ré-export compatible de `support::redact` (`REQ-OBS-008`, `REQ-OBS-009`, `REQ-TEL-005`).
 
-use revx_client::{Error, ErrorKind};
-
-/// Résultat normalisé et expurgé d'une erreur `revx_client::Error`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RedactedError {
-    pub kind: ErrorKind,
-    pub kind_label: &'static str,
-    pub http_status: Option<u16>,
-    pub retry_after_ms: Option<u64>,
-    pub message_redacted: String,
-}
-
-/// Retourne l'étiquette canonique d'un `ErrorKind` pour les événements NDJSON.
-#[inline]
-pub const fn error_kind_label(kind: ErrorKind) -> &'static str {
-    match kind {
-        ErrorKind::Fatal => "Fatal",
-        ErrorKind::RateLimited => "RateLimited",
-        ErrorKind::Transient => "Transient",
-        ErrorKind::AmbiguousExecution => "AmbiguousExecution",
-        ErrorKind::OrderRejected => "OrderRejected",
-        ErrorKind::InvalidRequest => "InvalidRequest",
-    }
-}
-
-/// Filtre défensif garantissant qu'aucun chemin disque, clé, en-tête ou URL n'est jamais écrit sur disque (`REQ-OBS-008`, `REQ-OBS-009`).
-pub fn sanitize_redacted_message(candidate: &str) -> String {
-    let lower = candidate.to_ascii_lowercase();
-    let forbidden = candidate.is_empty()
-        || candidate.contains(['/', '\\', ':', ' ', '\t', '\n', '\r'])
-        || lower.contains(".env")
-        || lower.contains(".pem")
-        || lower.contains(".key")
-        || lower.contains("revx_")
-        || lower.contains("bearer")
-        || lower.contains("http://")
-        || lower.contains("https://");
-    if forbidden {
-        "redacted".to_string()
-    } else {
-        candidate.to_string()
-    }
-}
-
-/// Transforme une `revx_client::Error` en représentation strictement expurgée (`REQ-OBS-009`).
-/// Ne formate jamais `SigningKeyIo`, `EnvFile`, `Io`, `Request` URL/en-têtes ni `body_snippet` brut.
-pub fn redact_error(err: &Error) -> RedactedError {
-    let kind = err.classify();
-    let kind_label = error_kind_label(kind);
-    let http_status = err.status_code();
-    let retry_after_ms = err
-        .retry_after()
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-
-    let raw_label = match err {
-        Error::RateLimited { .. } | Error::Api { status: 429, .. } => "rate_limited".to_string(),
-        Error::Api { status, .. } => format!("http_error_{status}"),
-        Error::Request(req_err) => {
-            if req_err.is_builder() {
-                "fatal_auth_or_config".to_string()
-            } else if req_err.is_timeout() {
-                "network_timeout".to_string()
-            } else if req_err.is_connect() {
-                "network_connect".to_string()
-            } else if req_err.is_body() {
-                "network_body".to_string()
-            } else if req_err.is_decode() {
-                "network_decode".to_string()
-            } else {
-                "network_request".to_string()
-            }
-        }
-        Error::JsonDeserialize { .. } => "json_decode".to_string(),
-        Error::Json(_) | Error::InvalidRequest(_) => "invalid_request".to_string(),
-        Error::Io(_)
-        | Error::SigningKeyIo { .. }
-        | Error::Url(_)
-        | Error::InvalidApiKey(_)
-        | Error::InvalidSigningKey(_)
-        | Error::MissingEnvVar(_)
-        | Error::EnvFile(_)
-        | Error::InvalidBaseUrl
-        | Error::Clock => "fatal_auth_or_config".to_string(),
-    };
-
-    RedactedError {
-        kind,
-        kind_label,
-        http_status,
-        retry_after_ms,
-        message_redacted: sanitize_redacted_message(&raw_label),
-    }
-}
+pub use support::redact::*;
 
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+
+    use revx_client::{Error, ErrorKind};
 
     use super::*;
 

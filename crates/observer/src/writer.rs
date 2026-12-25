@@ -3,72 +3,16 @@
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use domain::{ObservationRecord, RecordEnvelope, SCHEMA_VERSION, ShutdownReason};
+pub use support::time::{ClockOrigin, current_epoch_ms, utc_components, utc_hour_bucket};
 use tokio::sync::{mpsc, oneshot, watch};
 
 pub const CTRL_CHANNEL_CAPACITY: usize = 64;
 pub const DATA_CHANNEL_CAPACITY: usize = 4096;
 pub const FLUSH_LINE_THRESHOLD: usize = 64;
 pub const FLUSH_INTERVAL_MS: u64 = 1000;
-
-/// Horloge monotone partagée relative au démarrage du processus collecteur.
-#[derive(Debug, Clone)]
-pub struct ClockOrigin {
-    start: Instant,
-}
-
-impl ClockOrigin {
-    pub fn now() -> Self {
-        Self {
-            start: Instant::now(),
-        }
-    }
-
-    #[inline]
-    pub fn mono_us(&self) -> u64 {
-        u64::try_from(self.start.elapsed().as_micros()).unwrap_or(u64::MAX)
-    }
-}
-
-/// Horodatage Unix UTC en millisecondes sans panique.
-#[inline]
-pub fn current_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
-}
-
-/// Convertit un horodatage Unix UTC en millisecondes en `(année, mois, jour, heure, minute, seconde)`.
-pub fn utc_components(epoch_ms: u64) -> (i64, u32, u32, u32, u32, u32) {
-    let total_secs = epoch_ms / 1000;
-    let second = (total_secs % 60) as u32;
-    let minute = ((total_secs / 60) % 60) as u32;
-    let hour = ((total_secs / 3600) % 24) as u32;
-    let days = (total_secs / 86_400) as i64;
-
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(m <= 2);
-
-    (year, m as u32, d as u32, hour, minute, second)
-}
-
-/// Clé de seau horaire UTC `(année, mois, jour, heure)` dérivée de `epoch_ms`.
-#[inline]
-pub fn utc_hour_bucket(epoch_ms: u64) -> (i64, u32, u32, u32) {
-    let (year, month, day, hour, _, _) = utc_components(epoch_ms);
-    (year, month, day, hour)
-}
 
 /// Nom de fichier horaire UTC `YYYYMMDD-HH.ndjson` (`REQ-OBS-010`).
 pub fn bucket_filename(bucket: (i64, u32, u32, u32)) -> String {
