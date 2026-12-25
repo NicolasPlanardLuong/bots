@@ -319,6 +319,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "domain",
+ "dotenvy",
+ "ed25519-dalek",
+ "engine-core",
+ "reqwest",
+ "revx-client",
+ "serde",
+ "serde_json",
+ "sha2",
+ "support",
+ "tokio",
+ "url",
+ "wiremock",
+]
+
+[[package]]
 name = "engine-core"
 version = "0.1.0"
 dependencies = [
