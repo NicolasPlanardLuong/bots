@@ -1,8 +1,8 @@
 # `trading_bot` — Project State Snapshot
 
 - **Repository:** `/home/nicolas/titan-repos/trading_bot` (NFSv4.2 -> `/srv/titan/repos/trading_bot` on `titan`, `riscv64gc` sans RVV)
-- **HEAD:** `b6bf168` (`docs(arch): add executable Phase 2 architecture plan`)
-- **Git state:** Lot 4A implémenté et validé sur `titan` (non committé : `domain::FixedDecimal::cmp_mul`, `crates/support/`, refactorisation mince `observer`, `Cargo.lock`, `docs/STATE.md`)
+- **HEAD:** `bd8680f` (`feat(domain,support,observer): add cmp_mul and extract shared support crate (Lot 4A)`)
+- **Git state:** Lot 4B implémenté et validé sur `titan` (non committé : `crates/engine-core/`, `Cargo.lock`, `docs/STATE.md`)
 - **Snapshot date:** `2026-12-25`
 
 ## 1. Topology
@@ -19,6 +19,7 @@
 ├── .env.example / .gitignore          [ACTIF — inclut /data/]
 ├── crates/
 │   ├── domain/                        [ACTIF — Lot 3A + 4A] (Cargo.toml, src/{lib,error,u256,decimal,pair,rules,record}.rs)
+│   ├── engine-core/                   [ACTIF — Lot 4B] (Cargo.toml, src/{lib,signed_decimal,config,exec_record,ring}.rs)
 │   ├── diagnostics/                   [ACTIF — Lot 3C] (Cargo.toml, src/{lib,main,cli,ingest,clock,stats,microstructure,markout,leadlag,report}.rs, tests/synthetic_diagnostics.rs)
 │   ├── observer/                      [ACTIF — Lot 3B + 4A] (Cargo.toml, src/{lib,main,cli,pairs_parser,disk,feed,trades_dedup,writer,redact}.rs, tests/wiremock_observer.rs)
 │   ├── support/                       [ACTIF — Lot 4A] (Cargo.toml, src/{lib,redact,disk,pairs_parser,time}.rs)
@@ -31,7 +32,7 @@
 
 ## 2. Tooling & Manifests
 - **`Cargo.toml`:** `[workspace]` with `resolver = "3"`, `members = ["crates/*"]`, `edition = "2024"`, `[workspace.lints.rust] unsafe_code = "forbid"`.
-- **`Cargo.lock`:** 205 locked packages (204 `b6bf168` + `support v0.1.0` seul ; 0 crate externe ajoutée).
+- **`Cargo.lock`:** 206 locked packages (205 `bd8680f` + `engine-core v0.1.0` seul ; 0 crate externe ajoutée).
 - **`deny.toml`:** v2 advisories & licenses (`Apache-2.0`, `BSD-3-Clause`, `CDLA-Permissive-2.0`, `ISC`, `MIT`, `Unicode-3.0`), `[[licenses.clarify]]` on `revx-client` (`MIT`, `license-files = []`), bans (`multiple-versions = "allow"`, `wildcards = "allow"`), sources (`crates.io-index` only; `unknown-registry = "deny"`, `unknown-git = "deny"`).
 - **`justfile` recipes (routed to `titan` with shared `CARGO_TARGET_DIR` & `sccache`):**
 
@@ -50,6 +51,7 @@
 ## 3. Crates & Modules
 - `crates/domain` (`domain = "0.1.0"`, `edition = "2024"`, `license = "MIT"`, `default = []`, optionnel `serde = ["dep:serde"]`): primitives exactes `U256` pur `std` (`pub(crate)`), `FixedDecimal` (`scale <= 28`, normalisation canonique, `cmp_mul` exact en `U256` sans `ScaleOverflow` avec `Err(Overflow)` fail-closed), `TradingPair`, `PairRules` (`quantize_*`, `validate_order_bounds`), et contrat NDJSON `RecordEnvelope` / `ObservationRecord` (`SCHEMA_VERSION = 1`, 7 variantes).
 - `crates/support` (`support = "0.1.0"`, `edition = "2024"`, `license = "MIT"`): bibliothèque feuille transverse (`redact`, `disk`, `pairs_parser`, `time`) dépendant uniquement de `domain` (défaut), `revx-client` (types d'erreur) et `serde_json = "1.0.157"` (zéro dépendance vers `observer`, zéro indexation `slice[..]`).
+- `crates/engine-core` (`engine-core = "0.1.0"`, `edition = "2024"`, `license = "MIT"`, `[Lot 4B]`): bibliothèque pure synchrone sans `revx-client`/`tokio`/`reqwest`/`support` (`domain[serde]`, `serde = "1.0.230"`, `serde_json = "1.0.157"`) : `SignedDecimal` (`-0 == +0`, `FloorNegInf`/`CeilPosInf`), `EngineConfig` (`#[serde(deny_unknown_fields, default)]`, `30/30` invariants `§8.3`, `terminal_deadline_ms = 15_000`, `ram_budget_bytes = 323_072_384`), `ExecutionRecordEnvelope` (`exec_schema_version = 1`, `session_id` 38 chars, `sa_<32 hex>`, Nit 1, 12 variantes, `LatchScope`, `reject_counts_by_status: BTreeMap<String, u64>` validé HTTP `100..=599`, zéro `NaN`/`Inf`), `FixedRing<T>` (`Box<[T]>` fixe, `LeadSample`/`MarkoutSample == 24 B`).
 - `crates/revx-client` (`revx-client = "0.1.0"`, `edition = "2024"`, `[GELÉ]`): Revolut X REST client (`src/{lib,client,error,types}.rs`), mock/unit tests (`tests/client.rs`), and `#[ignore]` live tests (`tests/live.rs`).
 - `docs/revx-client.md` (`[GELÉ]`): Authoritative Revolut X REST API contract, error classification, `ClientOrderId` / `replace_order` / HTTP `429` invariants.
 - `crates/observer` (`observer = "0.1.0"`, `edition = "2024"`, `license = "MIT"`): collecteur multi-flux lecture seule isolé par sub-account (`--feed`, `watch` non bloquant, `cooldown_until_mono_us` partagé par flux, déduplication `trades` ensemble/multiset `60s`/`100k`, écrivain NDJSON unique rotation horaire UTC & garde disque `df -Pk` / `--max-disk-bytes`) ; ré-exporte `support::{redact,disk,pairs_parser}` et réutilise `support::time` dans `writer.rs`.
@@ -74,7 +76,8 @@
 
 - **2026-12-24 (`ARCHITECTURE_PHASE2.md`, post-commit `5696f01`) :** Architecture exécutable Phase 2 rédigée en 7 sections sur le modèle d'`ARCHITECTURE.md` (zéro modification `crates/`, `Cargo.*`, `deny.toml`, `justfile`, `SPEC*.md`, `ARCHITECTURE.md`, `docs/revx-client.md`) : DAG acyclique 7 crates (`domain` +`FixedDecimal::cmp_mul` seul avec `U256` `pub(crate)`, feuille partagée `support` `{redact,disk,pairs_parser,time}`, `engine-core` pur sans `revx-client`/`tokio`, binaire `engine`, `0` dép. externe ajoutée à `Cargo.lock` : `204 -> 207` avec `3` membres locaux), chargeur `.env` strict + `sa_<32 hex>` + `RawPrivateTradesAdapter` (`set_sensitive(true)` API key & signature, `parse_retry_after_ms` local), ports `OrderSink`/`MarketReadPort`, topologie Tokio/WAL découplé (`sync_data()` sur fd cloné) + `.exec.lock` (NVMe local `titan`, jamais NFS), layout mémoire (`LeadSample`/`MarkoutSample` `24 B`, `323_072_384 B = 308,11 MiB <= 320 MiB`), `exec_schema_version = 1`, étapes `1..7`, machines `PairRole`/`OrderState`, algo `private_trades`, **4 nits de contre-revue v11 résolus**, traçabilité mécanique **`58/58 REQ-*`** et **`30/30` invariants `§8.3`**, plan `Lot 4A..4F` & checklist Gates `D0a/D0b/D1/D2` (`Restart=no` systemd). Citations `revx-client` vérifiées exactement (`client.rs:24,52-57,106,114-124,158-172,198-234,319-324,453-457,469-473,521,575-579,583-588,682-712`, `error.rs:102,119,135-143,186,188,208`, `types.rs:573-575,735-738`).
 - **2026-12-25 (Lot 4A sur `titan`) :** `domain::FixedDecimal::cmp_mul` (`U256` exact sans `ScaleOverflow`, `Err(DomainError::Overflow)` fail-closed, `U256` `pub(crate)`), création `crates/support` (`{redact,disk,pairs_parser,time}`, zéro `slice[..]`, `license = "MIT"`), refactorisation mince `crates/observer` (ré-exports `redact`/`disk`/`pairs_parser` + `writer` via `support::time`). Validations `exit 0` : `just fmt-fix`, `just ci` (`78` tests passés, `2` `#[ignore]` live skippés : `18` `domain` + `11` `support` + `27` `observer` [`19` unit + `8` `wiremock`] + `12` `diagnostics` + `10` `revx-client`), `just security` (`cargo deny check` + `cargo audit` sur `205` paquets), `just check-frozen`, `cargo test -p domain --no-default-features` (`17/17`), `cargo test -p domain --all-features` (`18/18`), `cargo tree -p domain --no-default-features --edges normal` (`domain v0.1.0` seul), `git diff Cargo.lock` (`support v0.1.0` + arête `observer -> support` uniquement, `0` crate externe ajoutée).
+- **2026-12-25 (Lot 4B sur `titan`) :** création `crates/engine-core` (`Cargo.toml`, `src/{lib,signed_decimal,config,exec_record,ring}.rs`). Validations `exit 0` : `just fmt-fix`, `just ci` (`124` tests passés, `2` `#[ignore]` live skippés : `46` `engine-core` [dont `inv_01..inv_30`] + `18` `domain` + `11` `support` + `27` `observer` + `12` `diagnostics` + `10` `revx-client`), `just check-frozen`, `just security` (`cargo deny check` + `cargo audit` sur `206` paquets), `cargo nextest run -p engine-core` (`46/46`), `cargo tree -p engine-core --edges normal` (`domain[serde]`, `serde`, `serde_json` seuls), `git diff Cargo.lock` (`engine-core v0.1.0` seul, `0` crate externe ajoutée).
 
 ## 6. Tasks & Next Step
-- **Current:** Phase 1 (Lots 3A/3B/3C) committée (`62643a8`), `SPEC_PHASE2.md` v11 verrouillée (`5696f01`), `ARCHITECTURE_PHASE2.md` committée (`b6bf168`), **`Lot 4A` implémenté et validé sur `titan` (non committé)**.
-- **Next step:** Commit atomique `Lot 4A`, puis démarrage de **`Lot 4B`** (`crates/engine-core` partie 1 : `signed_decimal.rs`, `config.rs` `30/30` invariants `§8.3`, `exec_record.rs` `exec_schema_version = 1`, `ring.rs` `FixedRing<T>`).
+- **Current:** Phase 1 committée (`62643a8`), `SPEC_PHASE2.md` v11 verrouillée (`5696f01`), `ARCHITECTURE_PHASE2.md` (`b6bf168`), `Lot 4A` committé (`bd8680f`), **`Lot 4B` implémenté et validé sur `titan` (non committé)**.
+- **Next step:** Commit atomique `Lot 4B`, puis démarrage de **`Lot 4C`** (`crates/engine-core` partie 2 : `clock.rs`, `leadlag.rs`, `markout.rs`, `role_allocator.rs`, `pricing.rs`, `strategy.rs`, `risk.rs`, `order_sm.rs`, `reconcile.rs`, `private_trades.rs`).
