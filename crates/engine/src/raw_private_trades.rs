@@ -7,6 +7,7 @@
 //! - `parse_retry_after_ms` réimplémenté localement (`client.rs:682` étant privé), repli `250 ms` sur HTTP `429`.
 //! - Mapping d'erreur unifié `PrivateTradesErrorClass` couvrant `RawPrivateTradesAdapter` ET `revx_client::Error`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -32,12 +33,38 @@ pub const MAX_PRIVATE_TRADE_RANGE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 /// Repli conservateur sur HTTP `429` lorsque `Retry-After` est absent ou illisible (`REQ-RSK-008`).
 pub const DEFAULT_RETRY_AFTER_MS: u64 = 250;
 
+/// Rôle de liquidité normalisé (`maker` / `taker`) observé sur un trade privé (`REQ-TEL-005`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TradeLiquidityRole {
+    Maker,
+    Taker,
+}
+
+impl TradeLiquidityRole {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Maker => "maker",
+            Self::Taker => "taker",
+        }
+    }
+}
+
 /// Réponse décodée strictement depuis `GET /1.0/trades/private/{symbol}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawPrivateTradesResponse {
     pub trades: Vec<PrivateTradeEvent>,
     pub next_cursor: Option<String>,
     pub metadata_timestamp: Option<u64>,
+    /// Résumé structurel non-sensible : noms de champs JSON bruts -> types JSON observés
+    /// (`"string" | "number" | "bool" | "null" | "array" | "object"`), zéro valeur brute.
+    pub observed_field_types: BTreeMap<String, BTreeSet<String>>,
+    /// Rôle normalisé (`maker` / `taker`) par trade, aligné sur `trades`.
+    pub trade_roles: Vec<Option<TradeLiquidityRole>>,
+    /// Ensemble distinct des rôles normalisés (`maker` / `taker`) observés dans cette réponse.
+    pub observed_roles: BTreeSet<TradeLiquidityRole>,
+    /// Ensemble distinct des devises de frais (`fee_currency` / `fc`) observées.
+    pub observed_fee_currencies: BTreeSet<String>,
 }
 
 /// Erreur expurgée retournée par `RawPrivateTradesAdapter` (zéro corps HTTP brut, chemin ou clé).
@@ -90,7 +117,7 @@ impl std::error::Error for RawPrivateTradesError {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrivateTradesErrorClass {
     RateLimited { retry_after_ms: u64 },
-    Fatal,
+    Fatal { sub_account_wide: bool },
     NotFoundSymbol,
     StructuralHttpError { status: u16 },
     SchemaDecodeError,
@@ -106,7 +133,14 @@ impl PrivateTradesErrorClass {
             RawPrivateTradesError::RateLimited { retry_after_ms } => {
                 Self::RateLimited { retry_after_ms }
             }
-            RawPrivateTradesError::Fatal { .. } => Self::Fatal,
+            RawPrivateTradesError::Fatal {
+                http_status: Some(405 | 410),
+            } => Self::Fatal {
+                sub_account_wide: false,
+            },
+            RawPrivateTradesError::Fatal { .. } => Self::Fatal {
+                sub_account_wide: true,
+            },
             RawPrivateTradesError::NotFoundSymbol => Self::NotFoundSymbol,
             RawPrivateTradesError::StructuralHttpError { status } => {
                 Self::StructuralHttpError { status }
@@ -121,7 +155,9 @@ impl PrivateTradesErrorClass {
     /// vers la **même** classification normative unifiée (`ARCHITECTURE_PHASE2.md` §2.2).
     pub fn from_revx_error(err: &revx_client::Error) -> Self {
         match err.classify() {
-            ErrorKind::Fatal => Self::Fatal,
+            ErrorKind::Fatal => Self::Fatal {
+                sub_account_wide: crate::actor::is_shared_client_fatal(err),
+            },
             ErrorKind::RateLimited => {
                 let retry_after_ms = err
                     .retry_after()
@@ -152,9 +188,9 @@ impl PrivateTradesErrorClass {
     #[inline]
     pub const fn immediate_quarantine_reason(self) -> Option<QuarantineReason> {
         match self {
-            Self::Fatal => Some(QuarantineReason::FatalError {
-                sub_account_wide: true,
-            }),
+            Self::Fatal { sub_account_wide } => {
+                Some(QuarantineReason::FatalError { sub_account_wide })
+            }
             Self::NotFoundSymbol => Some(QuarantineReason::PrivateTradesNotFound),
             Self::StructuralHttpError { .. } => Some(QuarantineReason::PrivateTradesStructuralHttp),
             Self::SchemaDecodeError => Some(QuarantineReason::PrivateTradesSchemaError),
@@ -449,6 +485,48 @@ fn decode_opt_side(val: Option<&Value>) -> Result<Option<ExecOrderSide>, RawPriv
     }
 }
 
+/// Retourne exclusivement le nom de type JSON (`"string" | "number" | "bool" | "null" | "array" | "object"`).
+#[inline]
+pub fn json_type_name(val: &Value) -> &'static str {
+    match val {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn decode_opt_role_from_value(val: &Value) -> Option<TradeLiquidityRole> {
+    match val {
+        Value::Bool(true) => Some(TradeLiquidityRole::Maker),
+        Value::Bool(false) => Some(TradeLiquidityRole::Taker),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.eq_ignore_ascii_case("maker") {
+                Some(TradeLiquidityRole::Maker)
+            } else if trimmed.eq_ignore_ascii_case("taker") {
+                Some(TradeLiquidityRole::Taker)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn decode_opt_liquidity_role(obj: &serde_json::Map<String, Value>) -> Option<TradeLiquidityRole> {
+    for key in ["role", "liquidity_role", "is_maker", "maker"] {
+        if let Some(val) = obj.get(key)
+            && let Some(role) = decode_opt_role_from_value(val)
+        {
+            return Some(role);
+        }
+    }
+    None
+}
+
 fn decode_private_trades_value(
     root: &Value,
 ) -> Result<RawPrivateTradesResponse, RawPrivateTradesError> {
@@ -474,10 +552,22 @@ fn decode_private_trades_value(
     };
 
     let mut trades = Vec::with_capacity(data.len());
+    let mut trade_roles = Vec::with_capacity(data.len());
+    let mut observed_field_types: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut observed_roles: BTreeSet<TradeLiquidityRole> = BTreeSet::new();
+    let mut observed_fee_currencies: BTreeSet<String> = BTreeSet::new();
+
     for item in data {
         let entry = item
             .as_object()
             .ok_or(RawPrivateTradesError::SchemaDecodeError)?;
+        for (k, v) in entry {
+            observed_field_types
+                .entry(k.clone())
+                .or_default()
+                .insert(json_type_name(v).to_string());
+        }
+
         let tdt_venue_ms = entry
             .get("tdt")
             .ok_or(RawPrivateTradesError::SchemaDecodeError)
@@ -506,6 +596,14 @@ fn decode_private_trades_value(
         };
         let fee_currency = decode_opt_trimmed_string(entry, "fee_currency")?
             .or(decode_opt_trimmed_string(entry, "fc")?);
+        if let Some(ref ccy) = fee_currency {
+            observed_fee_currencies.insert(ccy.clone());
+        }
+        let role = decode_opt_liquidity_role(entry);
+        if let Some(r) = role {
+            observed_roles.insert(r);
+        }
+        trade_roles.push(role);
 
         trades.push(PrivateTradeEvent {
             trade_id,
@@ -524,6 +622,10 @@ fn decode_private_trades_value(
         trades,
         next_cursor,
         metadata_timestamp,
+        observed_field_types,
+        trade_roles,
+        observed_roles,
+        observed_fee_currencies,
     })
 }
 
@@ -1048,16 +1150,46 @@ mod tests {
                 "{\"err\":\"rate\"}",
                 PrivateTradesErrorClass::RateLimited { retry_after_ms: 0 },
             ),
-            (302, None, "", PrivateTradesErrorClass::Fatal),
+            (
+                302,
+                None,
+                "",
+                PrivateTradesErrorClass::Fatal {
+                    sub_account_wide: true,
+                },
+            ),
             (
                 401,
                 None,
                 "{\"secret\":\"leak\"}",
-                PrivateTradesErrorClass::Fatal,
+                PrivateTradesErrorClass::Fatal {
+                    sub_account_wide: true,
+                },
             ),
-            (403, None, "", PrivateTradesErrorClass::Fatal),
-            (405, None, "", PrivateTradesErrorClass::Fatal),
-            (410, None, "", PrivateTradesErrorClass::Fatal),
+            (
+                403,
+                None,
+                "",
+                PrivateTradesErrorClass::Fatal {
+                    sub_account_wide: true,
+                },
+            ),
+            (
+                405,
+                None,
+                "",
+                PrivateTradesErrorClass::Fatal {
+                    sub_account_wide: false,
+                },
+            ),
+            (
+                410,
+                None,
+                "",
+                PrivateTradesErrorClass::Fatal {
+                    sub_account_wide: false,
+                },
+            ),
             (404, None, "", PrivateTradesErrorClass::NotFoundSymbol),
             (408, None, "", PrivateTradesErrorClass::Transient),
             (418, None, "", PrivateTradesErrorClass::Transient),
@@ -1200,5 +1332,89 @@ mod tests {
         assert!(!prod.contains("replace_order"));
         assert!(!prod.contains("cancel_order"));
         assert!(!prod.contains("cancel_all_orders"));
+    }
+
+    #[test]
+    fn structural_schema_summary_captures_field_types_roles_and_fee_currencies_without_raw_values()
+    {
+        let root = json!({
+            "data": [
+                {
+                    "tdt": "1500",
+                    "p": "100.25",
+                    "q": "0.5",
+                    "s": "buy",
+                    "role": "MAKER",
+                    "fee_currency": " BBB ",
+                    "order_id": "secret-ord-1",
+                    "extra_meta": {"nested_secret": "must-not-appear"},
+                    "flag": true
+                },
+                {
+                    "tdt": 1600,
+                    "p": 100.5,
+                    "q": "0.25",
+                    "s": "sell",
+                    "maker": false,
+                    "fc": "AAA",
+                    "client_order_id": "secret-cid-2",
+                    "extra_meta": null
+                },
+                {
+                    "tdt": 1700,
+                    "p": "100.75",
+                    "q": "0.1",
+                    "liquidity_role": "unexpected-raw-secret-role",
+                    "fee_currency": "BBB",
+                    "arr": [1, 2]
+                }
+            ]
+        });
+
+        let decoded = decode_private_trades_value(&root).unwrap();
+        assert_eq!(decoded.trades.len(), 3);
+        assert_eq!(
+            decoded.trade_roles,
+            vec![
+                Some(TradeLiquidityRole::Maker),
+                Some(TradeLiquidityRole::Taker),
+                None,
+            ]
+        );
+        assert_eq!(
+            decoded.observed_roles,
+            BTreeSet::from([TradeLiquidityRole::Maker, TradeLiquidityRole::Taker])
+        );
+        assert_eq!(
+            decoded.observed_fee_currencies,
+            BTreeSet::from(["AAA".to_string(), "BBB".to_string()])
+        );
+        assert_eq!(
+            decoded.observed_field_types.get("tdt"),
+            Some(&BTreeSet::from([
+                "string".to_string(),
+                "number".to_string()
+            ]))
+        );
+        assert_eq!(
+            decoded.observed_field_types.get("extra_meta"),
+            Some(&BTreeSet::from(["object".to_string(), "null".to_string()]))
+        );
+        assert_eq!(
+            decoded.observed_field_types.get("flag"),
+            Some(&BTreeSet::from(["bool".to_string()]))
+        );
+        assert_eq!(
+            decoded.observed_field_types.get("arr"),
+            Some(&BTreeSet::from(["array".to_string()]))
+        );
+
+        let rendered_types = format!("{:?}", decoded.observed_field_types);
+        let rendered_roles = format!("{:?}", decoded.observed_roles);
+        assert!(!rendered_types.contains("secret-ord-1"));
+        assert!(!rendered_types.contains("secret-cid-2"));
+        assert!(!rendered_types.contains("must-not-appear"));
+        assert!(!rendered_types.contains("unexpected-raw-secret-role"));
+        assert!(!rendered_roles.contains("unexpected-raw-secret-role"));
     }
 }

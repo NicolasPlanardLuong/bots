@@ -268,6 +268,22 @@ impl WalHandles {
         }
     }
 
+    /// Envoie un `StrategyDecision` avec backpressure asynchrone sans jamais dropper.
+    ///
+    /// **Réservé exclusivement au mode `EngineMode::Replay`** pour garantir `dropped_records == 0`
+    /// et un déterminisme strict au-delà de `WAL_DATA_CHANNEL_CAPACITY` (`4096`).
+    pub async fn send_replay_strategy_decision(&self, event: WalEvent) -> Result<(), WalError> {
+        if !matches!(&event.record, ExecutionRecord::StrategyDecision { .. }) {
+            return Err(WalError::InvalidRecordForChannel(
+                "data_tx accepts only ExecutionRecord::StrategyDecision",
+            ));
+        }
+        self.data_tx
+            .send(event)
+            .await
+            .map_err(|_| WalError::ChannelClosed)
+    }
+
     #[inline]
     pub fn dropped_records(&self) -> u64 {
         self.dropped_records.load(Ordering::Relaxed)
@@ -686,12 +702,32 @@ pub fn spawn_wal_writer(
                             let _ = ack.send(res);
                         }
                         Some(WalCtrlCommand::FlushAndFinish { end_event, ack }) => {
-                            if let Some(ev) = end_event {
-                                if !matches!(&ev.record, ExecutionRecord::EngineEnd { .. }) {
-                                    let _ = ack.send(Err(WalError::InvalidRecordForChannel(
-                                        "FlushAndFinish end_event must be ExecutionRecord::EngineEnd",
-                                    )));
-                                    continue;
+                            if let Some(ref ev) = end_event
+                                && !matches!(&ev.record, ExecutionRecord::EngineEnd { .. })
+                            {
+                                let _ = ack.send(Err(WalError::InvalidRecordForChannel(
+                                    "FlushAndFinish end_event must be ExecutionRecord::EngineEnd",
+                                )));
+                                continue;
+                            }
+                            while let Ok(event) = data_rx.try_recv() {
+                                if matches!(&event.record, ExecutionRecord::StrategyDecision { .. })
+                                {
+                                    let _ = core.write_event(event, false);
+                                }
+                            }
+                            if let Some(mut ev) = end_event {
+                                core.drain_rotation_sync_errors();
+                                if let ExecutionRecord::EngineEnd {
+                                    ref mut total_records,
+                                    ref mut writer_io_error,
+                                    ref mut dropped_records,
+                                    ..
+                                } = ev.record
+                                {
+                                    *total_records = core.records_written.saturating_add(1);
+                                    *writer_io_error = core.io_error.load(Ordering::Relaxed);
+                                    *dropped_records = dropped_for_task.load(Ordering::Relaxed);
                                 }
                                 let _ = core.write_event(ev, true);
                             }
@@ -699,6 +735,12 @@ pub fn spawn_wal_writer(
                             break;
                         }
                         None => {
+                            while let Ok(event) = data_rx.try_recv() {
+                                if matches!(&event.record, ExecutionRecord::StrategyDecision { .. })
+                                {
+                                    let _ = core.write_event(event, false);
+                                }
+                            }
                             break;
                         }
                     }
