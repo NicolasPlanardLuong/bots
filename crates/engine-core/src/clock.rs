@@ -15,6 +15,14 @@ pub const FROZEN_VENUE_TS_THRESHOLD_COUNT: usize = 10;
 pub const MIN_CLOCK_EPSILON_MS: u64 = 50;
 /// Capacité par défaut du tampon de skew (absorbe jusqu'à `36_000` obs / heure à `100 ms`).
 pub const DEFAULT_MAX_SKEW_SAMPLES: usize = 36_000;
+/// Nombre initial d'échantillons `skew` ingérés à pleine cadence avant sous-échantillonnage `1 Hz`.
+pub const CLOCK_COLD_INGEST_COUNT: usize = 64;
+/// Période de sous-échantillonnage des observations `skew` après convergence à froid (`1 Hz`).
+pub const CLOCK_SKEW_SUBSAMPLE_US: u64 = 1_000_000;
+/// Période minimale de recalcul de `(theta_h, mad_h_ms)` en régime établi (`5 s`).
+pub const CLOCK_STATS_RECOMPUTE_INTERVAL_US: u64 = 5_000_000;
+/// Plafond de préallocation indicative (en secondes) pour une fenêtre `<= 4096 s`.
+const MAX_PREALLOC_WINDOW_SECS: u64 = 4_096;
 /// Capacité par défaut de l'historique des sauts NTP.
 pub const DEFAULT_MAX_NTP_JUMPS: usize = 1_024;
 /// Borne sûre pour cast `f64 -> i128` : `i64::MAX as f64` vaut exactement `2^63` en IEEE-754
@@ -290,6 +298,11 @@ pub struct LiveClockEstimator {
     ntp_jump_threshold_ms: u64,
     client_request_timeout_ms: u64,
     samples: VecDeque<SkewSample>,
+    scratch_vals: Vec<f64>,
+    scratch_devs: Vec<f64>,
+    cached_stats: Option<(f64, f64)>,
+    last_skew_stored_mono_us: Option<u64>,
+    last_stats_recompute_mono_us: Option<u64>,
     ntp_jumps: VecDeque<NtpJumpSpan>,
     prev_offset: Option<(u64, u64, i128)>,
     prev_venue_ts_ms: Option<u64>,
@@ -321,13 +334,24 @@ impl LiveClockEstimator {
     ) -> Self {
         let cap_samples = max_samples.max(1);
         let cap_jumps = max_ntp_jumps.max(1);
+        let window_us = window_ms.saturating_mul(1_000);
+        let expected_cap = CLOCK_COLD_INGEST_COUNT
+            .saturating_add(
+                (window_us / CLOCK_SKEW_SUBSAMPLE_US).min(MAX_PREALLOC_WINDOW_SECS) as usize,
+            )
+            .min(cap_samples);
         Self {
-            window_us: window_ms.saturating_mul(1_000),
+            window_us,
             max_samples: cap_samples,
             max_ntp_jumps: cap_jumps,
             ntp_jump_threshold_ms,
             client_request_timeout_ms,
-            samples: VecDeque::with_capacity(cap_samples.min(1024)),
+            samples: VecDeque::with_capacity(expected_cap),
+            scratch_vals: Vec::with_capacity(expected_cap),
+            scratch_devs: Vec::with_capacity(expected_cap),
+            cached_stats: None,
+            last_skew_stored_mono_us: None,
+            last_stats_recompute_mono_us: None,
             ntp_jumps: VecDeque::with_capacity(cap_jumps.min(64)),
             prev_offset: None,
             prev_venue_ts_ms: None,
@@ -336,6 +360,26 @@ impl LiveClockEstimator {
             last_venue_ts_present: false,
             has_ever_seen_venue_ts: false,
         }
+    }
+
+    #[inline]
+    fn is_usable(&self) -> bool {
+        self.has_ever_seen_venue_ts
+            && self.last_venue_ts_present
+            && !self.venue_ts_frozen
+            && !self.samples.is_empty()
+    }
+
+    fn recompute_cached_stats(&mut self, now_mono_us: u64) {
+        self.scratch_vals.clear();
+        for s in &self.samples {
+            if s.skew_ms.is_finite() {
+                self.scratch_vals.push(s.skew_ms);
+            }
+        }
+        self.cached_stats =
+            median_and_mad_with_scratch(&mut self.scratch_vals, &mut self.scratch_devs);
+        self.last_stats_recompute_mono_us = Some(now_mono_us);
     }
 
     /// Détecte un éventuel saut NTP `|Δ(epoch_ms - mono_us/1000)| > ntp_jump_ms` (`REQ-RSK-007`).
@@ -375,13 +419,19 @@ impl LiveClockEstimator {
         venue_ts_ms: Option<u64>,
         bbo_distinct: bool,
     ) -> ClockObservationResult {
+        let was_usable = self.is_usable();
         let ntp_jump = self.detect_ntp_jump(t_recv_mono_us, t_recv_epoch_ms);
-        self.prune_old_samples(t_recv_mono_us);
+        let (evicted, emptied) = self.prune_old_samples(t_recv_mono_us);
 
         let Some(vts) = venue_ts_ms else {
             self.last_venue_ts_present = false;
             self.prev_venue_ts_ms = None;
             self.consecutive_same_venue_ts_distinct_bbo = 0;
+            if emptied || self.samples.is_empty() {
+                self.cached_stats = None;
+                self.last_skew_stored_mono_us = None;
+                self.last_stats_recompute_mono_us = None;
+            }
             return ClockObservationResult {
                 ntp_jump,
                 venue_ts_frozen: self.venue_ts_frozen,
@@ -419,14 +469,46 @@ impl LiveClockEstimator {
             .saturating_add(i128::from(t_recv_epoch_ms))
             .saturating_sub(2_i128.saturating_mul(i128::from(vts)));
         let skew_ms = (diff2 as f64) * 0.5;
+        let mut stored_skew = false;
         if skew_ms.is_finite() {
-            if self.samples.len() >= self.max_samples {
-                self.samples.pop_front();
+            // Ingestion complète à froid (`len < 64`), puis sous-échantillonnage `1 Hz` (`<= 3 664` éch. / 3 600 s).
+            let should_store = self.samples.len() < CLOCK_COLD_INGEST_COUNT
+                || self.last_skew_stored_mono_us.is_none_or(|last| {
+                    t_recv_mono_us.saturating_sub(last) >= CLOCK_SKEW_SUBSAMPLE_US
+                });
+            if should_store {
+                if self.samples.len() >= self.max_samples {
+                    self.samples.pop_front();
+                }
+                self.samples.push_back(SkewSample {
+                    t_mono_us: t_recv_mono_us,
+                    skew_ms,
+                });
+                self.last_skew_stored_mono_us = Some(t_recv_mono_us);
+                stored_skew = true;
             }
-            self.samples.push_back(SkewSample {
-                t_mono_us: t_recv_mono_us,
-                skew_ms,
+        }
+
+        let is_usable_now = self.is_usable();
+        if !is_usable_now {
+            if self.samples.is_empty() {
+                self.cached_stats = None;
+                self.last_skew_stored_mono_us = None;
+                self.last_stats_recompute_mono_us = None;
+            }
+        } else {
+            let alignment_transition = was_usable != is_usable_now;
+            let recompute_due = self.last_stats_recompute_mono_us.is_none_or(|last| {
+                t_recv_mono_us.saturating_sub(last) >= CLOCK_STATS_RECOMPUTE_INTERVAL_US
             });
+            let needs_recompute = self.cached_stats.is_none()
+                || alignment_transition
+                || emptied
+                || (self.samples.len() <= CLOCK_COLD_INGEST_COUNT && (stored_skew || evicted > 0))
+                || ((stored_skew || evicted > 0) && recompute_due);
+            if needs_recompute {
+                self.recompute_cached_stats(t_recv_mono_us);
+            }
         }
 
         ClockObservationResult {
@@ -436,15 +518,25 @@ impl LiveClockEstimator {
         }
     }
 
-    fn prune_old_samples(&mut self, now_mono_us: u64) {
+    fn prune_old_samples(&mut self, now_mono_us: u64) -> (usize, bool) {
+        let had_samples = !self.samples.is_empty();
         let cutoff = now_mono_us.saturating_sub(self.window_us);
+        let mut evicted = 0usize;
         while let Some(front) = self.samples.front() {
             if front.t_mono_us < cutoff {
                 self.samples.pop_front();
+                evicted = evicted.saturating_add(1);
             } else {
                 break;
             }
         }
+        let emptied = had_samples && self.samples.is_empty();
+        if emptied {
+            self.cached_stats = None;
+            self.last_skew_stored_mono_us = None;
+            self.last_stats_recompute_mono_us = None;
+        }
+        (evicted, emptied)
     }
 
     /// Indique si l'intervalle monotone `[a_mono_us, b_mono_us]` traverse un saut NTP enregistré.
@@ -484,13 +576,9 @@ impl LiveClockEstimator {
         self.samples.len()
     }
 
-    /// Calcule l'instantané `(theta_h, mad_h_ms)` courant avec gardes **Nit 3**.
+    /// Lecture pure `O(1)` sans allocation ni tri de `(theta_h, mad_h_ms)` avec gardes **Nit 3**.
     pub fn snapshot(&self, rtt_p95_ms: f64) -> ClockSnapshot {
-        let usable = self.has_ever_seen_venue_ts
-            && self.last_venue_ts_present
-            && !self.venue_ts_frozen
-            && !self.samples.is_empty();
-        if !usable {
+        if !self.is_usable() {
             return ClockSnapshot::from_estimate(
                 false,
                 0.0,
@@ -500,13 +588,7 @@ impl LiveClockEstimator {
             );
         }
 
-        let vals: Vec<f64> = self
-            .samples
-            .iter()
-            .map(|s| s.skew_ms)
-            .filter(|v| v.is_finite())
-            .collect();
-        let Some((theta_h, mad_h)) = median_and_mad(&vals) else {
+        let Some((theta_h, mad_h)) = self.cached_stats else {
             return ClockSnapshot::from_estimate(
                 false,
                 0.0,
@@ -526,39 +608,43 @@ impl LiveClockEstimator {
     }
 }
 
-/// Quantile linéaire R-7 sur tranche déjà triée croissante.
-pub(crate) fn quantile_r7_sorted(sorted: &[f64], p: f64) -> Option<f64> {
-    if sorted.is_empty() || !p.is_finite() || !(0.0..=1.0).contains(&p) {
+/// Médiane exacte R-7 (`p = 0.5`) en temps linéaire `O(n)` sans allocation via `select_nth_unstable_by`.
+fn median_inplace_f64(buf: &mut [f64]) -> Option<f64> {
+    let n = buf.len();
+    if n == 0 {
         return None;
     }
-    let n = sorted.len();
     if n == 1 {
-        let v = *sorted.first()?;
+        let v = buf.first().copied()?;
         return v.is_finite().then_some(v);
     }
-    let h = p * ((n - 1) as f64);
-    let k = h.floor() as usize;
-    let frac = h - (k as f64);
-    let lo = sorted.get(k).copied()?;
-    let hi = sorted.get((k + 1).min(n - 1)).copied()?;
-    let val = lo + frac * (hi - lo);
+    let hi_idx = n / 2;
+    let (left, hi_ref, _) = buf.select_nth_unstable_by(hi_idx, f64::total_cmp);
+    let hi = *hi_ref;
+    let val = if n.is_multiple_of(2) {
+        let lo = left.iter().copied().max_by(f64::total_cmp)?;
+        lo + 0.5 * (hi - lo)
+    } else {
+        hi
+    };
     val.is_finite().then_some(val)
 }
 
-/// Médiane et MAD (médiane des écarts absolus) sur valeurs finies.
-pub(crate) fn median_and_mad(values: &[f64]) -> Option<(f64, f64)> {
-    let mut sorted: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
-    if sorted.is_empty() {
-        return None;
+/// Médiane et MAD (médiane des écarts absolus) en `O(n)` en réutilisant les tampons de travail préalloués.
+fn median_and_mad_with_scratch(
+    scratch_vals: &mut [f64],
+    scratch_devs: &mut Vec<f64>,
+) -> Option<(f64, f64)> {
+    let med = median_inplace_f64(scratch_vals)?;
+    scratch_devs.clear();
+    for &v in scratch_vals.iter() {
+        let d = (v - med).abs();
+        if !d.is_finite() {
+            return None;
+        }
+        scratch_devs.push(d);
     }
-    sorted.sort_by(f64::total_cmp);
-    let med = quantile_r7_sorted(&sorted, 0.5)?;
-    let mut devs: Vec<f64> = sorted.iter().map(|v| (v - med).abs()).collect();
-    if !devs.iter().all(|d| d.is_finite()) {
-        return None;
-    }
-    devs.sort_by(f64::total_cmp);
-    let mad = quantile_r7_sorted(&devs, 0.5)?;
+    let mad = median_inplace_f64(scratch_devs.as_mut_slice())?;
     (med.is_finite() && mad.is_finite()).then_some((med, mad))
 }
 
@@ -718,5 +804,242 @@ mod tests {
             ClockAlignment::Uncalibrated
         );
         assert_eq!(est.snapshot(120.2).eps_clock_ms(), 121);
+    }
+
+    fn quantile_r7_sorted_ref(sorted: &[f64], p: f64) -> Option<f64> {
+        if sorted.is_empty() || !p.is_finite() || !(0.0..=1.0).contains(&p) {
+            return None;
+        }
+        let n = sorted.len();
+        if n == 1 {
+            let v = *sorted.first()?;
+            return v.is_finite().then_some(v);
+        }
+        let h = p * ((n - 1) as f64);
+        let k = h.floor() as usize;
+        let frac = h - (k as f64);
+        let lo = sorted.get(k).copied()?;
+        let hi = sorted.get((k + 1).min(n - 1)).copied()?;
+        let val = lo + frac * (hi - lo);
+        val.is_finite().then_some(val)
+    }
+
+    fn median_and_mad_sorted_ref(values: &[f64]) -> Option<(f64, f64)> {
+        let mut sorted: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+        if sorted.is_empty() {
+            return None;
+        }
+        sorted.sort_by(f64::total_cmp);
+        let med = quantile_r7_sorted_ref(&sorted, 0.5)?;
+        let mut devs: Vec<f64> = sorted.iter().map(|v| (v - med).abs()).collect();
+        if !devs.iter().all(|d| d.is_finite()) {
+            return None;
+        }
+        devs.sort_by(f64::total_cmp);
+        let mad = quantile_r7_sorted_ref(&devs, 0.5)?;
+        (med.is_finite() && mad.is_finite()).then_some((med, mad))
+    }
+
+    #[test]
+    fn linear_median_mad_matches_sorted_reference_on_odd_and_even_sizes() {
+        let mut scratch_devs = Vec::new();
+        assert_eq!(
+            median_and_mad_with_scratch(&mut [], &mut scratch_devs),
+            None
+        );
+
+        // Tailles paires/impaires variées avec valeurs négatives, doublons, outliers et -0.0/+0.0.
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_val = || -> f64 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let raw = (state % 2001) as i64 - 1000;
+            (raw as f64) * 0.25
+        };
+
+        for n in [1usize, 2, 3, 4, 5, 6, 7, 16, 17, 63, 64, 65, 128, 129] {
+            let mut data: Vec<f64> = (0..n).map(|_| next_val()).collect();
+            if n >= 4 {
+                data[0] = -0.0;
+                data[1] = 0.0;
+                data[2] = 50_000.5;
+                data[3] = data[n - 1];
+            }
+            let expected = median_and_mad_sorted_ref(&data).unwrap();
+            let mut work = data.clone();
+            let actual = median_and_mad_with_scratch(&mut work, &mut scratch_devs).unwrap();
+            assert_eq!(
+                actual.0.to_bits(),
+                expected.0.to_bits(),
+                "median mismatch for n={n}"
+            );
+            assert_eq!(
+                actual.1.to_bits(),
+                expected.1.to_bits(),
+                "MAD mismatch for n={n}"
+            );
+        }
+
+        // Débordement sur écart absolu -> None (fail-closed)
+        let mut overflow = vec![-f64::MAX, f64::MAX];
+        assert_eq!(
+            median_and_mad_with_scratch(&mut overflow, &mut scratch_devs),
+            None
+        );
+    }
+
+    #[test]
+    fn subsampling_1hz_bounds_buffer_and_preserves_immediate_fault_detection_and_5s_refresh() {
+        let mut est = LiveClockEstimator::new(50, 4_000);
+        let init_vals_cap = est.scratch_vals.capacity();
+        let init_devs_cap = est.scratch_devs.capacity();
+        let base_epoch = 1_750_000_000_000u64;
+
+        // 3 600 s à 5 Hz = 18 000 ticks : taille strictement bornée à <= 3 664 sans réallocation scratch.
+        for i in 0..18_000u64 {
+            let t_send = base_epoch + i * 200;
+            let t_recv = t_send + 20;
+            let t_mono = 1_000_000 + i * 200_000;
+            let vts = (t_send + t_recv) / 2 - 42;
+            let res = est.observe_book_sample(t_send, t_recv, t_mono, Some(vts), true);
+            assert!(res.ntp_jump.is_none());
+            assert!(!res.venue_ts_frozen);
+            assert!(!res.venue_ts_absent);
+            assert!(
+                est.sample_count() <= 3_664,
+                "sample_count={} exceeded 3664 at i={i}",
+                est.sample_count()
+            );
+        }
+        assert_eq!(est.scratch_vals.capacity(), init_vals_cap);
+        assert_eq!(est.scratch_devs.capacity(), init_devs_cap);
+        assert_eq!(est.snapshot(25.0).alignment(), ClockAlignment::Calibrated);
+        assert!((est.snapshot(25.0).theta_h_ms() - 42.0).abs() < 1e-9);
+
+        // Avancer de manière monotone jusqu'à un rafraîchissement 5 s, puis vérifier que +1 s ne recalcule pas.
+        let mut t_mono = 1_000_000 + 18_000 * 200_000;
+        let mut t_send = base_epoch + 18_000 * 200;
+        let mut last_recompute_before = est.last_stats_recompute_mono_us.unwrap();
+        let mut saw_refresh = false;
+        for _ in 0..30u64 {
+            let res =
+                est.observe_book_sample(t_send, t_send + 20, t_mono, Some(t_send + 10 - 42), true);
+            assert!(res.ntp_jump.is_none());
+            if est.last_stats_recompute_mono_us == Some(t_mono) {
+                last_recompute_before = t_mono;
+                saw_refresh = true;
+                break;
+            }
+            t_mono += 200_000;
+            t_send += 200;
+        }
+        assert!(saw_refresh, "expected 5 s cache refresh within 6 s");
+
+        t_mono += 1_000_000;
+        t_send += 1_000;
+        let _ = est.observe_book_sample(t_send, t_send + 20, t_mono, Some(t_send + 10 - 99), true);
+        assert_eq!(
+            est.last_stats_recompute_mono_us,
+            Some(last_recompute_before)
+        );
+
+        // Transition d'alignement (absent venue_ts_ms -> présent) : détection et recalcul immédiats < 5 s.
+        t_mono += 200_000;
+        t_send += 200;
+        let res_absent = est.observe_book_sample(t_send, t_send + 20, t_mono, None, true);
+        assert!(res_absent.venue_ts_absent);
+        assert_eq!(est.snapshot(70.0).alignment(), ClockAlignment::Uncalibrated);
+        assert_eq!(est.snapshot(70.0).eps_clock_ms(), 70);
+
+        t_mono += 200_000;
+        t_send += 200;
+        let res_back =
+            est.observe_book_sample(t_send, t_send + 20, t_mono, Some(t_send + 10 - 42), true);
+        assert!(!res_back.venue_ts_absent);
+        assert_eq!(est.snapshot(25.0).alignment(), ClockAlignment::Calibrated);
+        assert_eq!(est.last_stats_recompute_mono_us, Some(t_mono));
+
+        // NtpJump détecté immédiatement malgré la fenêtre de cache 5 s.
+        t_mono += 200_000;
+        t_send += 200;
+        let res_ntp =
+            est.observe_book_sample(t_send + 500, t_send + 520, t_mono, Some(t_send + 510), true);
+        assert!(res_ntp.ntp_jump.is_some());
+
+        // Gel venue_ts_ms détecté exactement au 10e BBO distinct consécutif malgré le cache 5 s.
+        let frozen_vts = t_send + 600;
+        for k in 0..9u64 {
+            t_mono += 200_000;
+            t_send += 200;
+            let res =
+                est.observe_book_sample(t_send + 500, t_send + 520, t_mono, Some(frozen_vts), true);
+            assert!(!res.venue_ts_frozen, "unexpected freeze at k={k}");
+        }
+        t_mono += 200_000;
+        t_send += 200;
+        let res_freeze =
+            est.observe_book_sample(t_send + 500, t_send + 520, t_mono, Some(frozen_vts), true);
+        assert!(res_freeze.venue_ts_frozen);
+        assert_eq!(est.snapshot(90.1).alignment(), ClockAlignment::Uncalibrated);
+        assert_eq!(est.snapshot(90.1).eps_clock_ms(), 91);
+
+        // Unfreeze -> recalcul immédiat.
+        t_mono += 200_000;
+        t_send += 200;
+        let res_unfreeze = est.observe_book_sample(
+            t_send + 500,
+            t_send + 520,
+            t_mono,
+            Some(frozen_vts + 200),
+            true,
+        );
+        assert!(!res_unfreeze.venue_ts_frozen);
+        assert_eq!(est.snapshot(25.0).alignment(), ClockAlignment::Calibrated);
+        assert_eq!(est.last_stats_recompute_mono_us, Some(t_mono));
+
+        // Gardes Nit 3 conservées sur snapshot() O(1).
+        assert_eq!(
+            est.snapshot(f64::NAN).alignment(),
+            ClockAlignment::Uncalibrated
+        );
+        assert_eq!(est.snapshot(f64::NAN).eps_clock_ms(), 4_000);
+        assert_eq!(est.snapshot(-1.0).alignment(), ClockAlignment::Uncalibrated);
+        assert_eq!(est.snapshot(-1.0).eps_clock_ms(), 4_000);
+
+        // Éviction vidant entièrement le tampon (> 3 600 s) -> recalcul immédiat sur le nouvel échantillon.
+        t_mono += 3_605_000_000;
+        t_send += 3_605_000;
+        est.observe_book_sample(
+            t_send + 500,
+            t_send + 520,
+            t_mono,
+            Some(t_send + 510 - 333),
+            true,
+        );
+        assert_eq!(est.sample_count(), 1);
+        assert!((est.snapshot(25.0).theta_h_ms() - 333.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn subsampling_cold_burst_same_timestamp_still_bounded_at_3664() {
+        let mut est = LiveClockEstimator::new(50, 4_000);
+        let base_epoch = 1_750_000_000_000u64;
+        for _ in 0..CLOCK_COLD_INGEST_COUNT {
+            est.observe_book_sample(
+                base_epoch,
+                base_epoch + 20,
+                1_000_000,
+                Some(base_epoch),
+                true,
+            );
+        }
+        assert_eq!(est.sample_count(), CLOCK_COLD_INGEST_COUNT);
+        for sec in 1..=3_605u64 {
+            let t_send = base_epoch + sec * 1_000;
+            let t_mono = 1_000_000 + sec * 1_000_000;
+            est.observe_book_sample(t_send, t_send + 20, t_mono, Some(t_send + 10), true);
+            assert!(est.sample_count() <= 3_664);
+        }
     }
 }

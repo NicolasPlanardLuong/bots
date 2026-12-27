@@ -921,12 +921,12 @@ pub fn compute_variance_ratio(
         grid_mid.push(mid_opt);
     }
 
-    let mut bad_step = vec![false; n_grid];
+    let mut bad_prefix = vec![0u64; n_grid];
     for k in 1..n_grid {
         let ok = grid_mid.get(k - 1).copied().flatten().is_some()
             && grid_mid.get(k).copied().flatten().is_some();
-        if !ok && let Some(slot) = bad_step.get_mut(k) {
-            *slot = true;
+        if !ok && let Some(slot) = bad_prefix.get_mut(k) {
+            *slot = 1;
         }
     }
 
@@ -938,8 +938,8 @@ pub fn compute_variance_ratio(
             let k_lo = ((t_prev.saturating_sub(t_start)) / step_us) as usize + 1;
             let k_hi = t_cur.saturating_sub(t_start).div_ceil(step_us) as usize;
             for k in k_lo..=k_hi.min(n_grid.saturating_sub(1)) {
-                if let Some(slot) = bad_step.get_mut(k) {
-                    *slot = true;
+                if let Some(slot) = bad_prefix.get_mut(k) {
+                    *slot = 1;
                 }
             }
         }
@@ -949,19 +949,16 @@ pub fn compute_variance_ratio(
     for &jt in &ntp_jumps {
         if jt >= t_start && jt <= t_end {
             let k = jt.saturating_sub(t_start).div_ceil(step_us) as usize;
-            if let Some(slot) = bad_step.get_mut(k.min(n_grid.saturating_sub(1))) {
-                *slot = true;
+            if let Some(slot) = bad_prefix.get_mut(k.min(n_grid.saturating_sub(1))) {
+                *slot = 1;
             }
         }
     }
 
-    let mut bad_prefix = Vec::with_capacity(n_grid);
     let mut acc = 0u64;
-    for &b in &bad_step {
-        if b {
-            acc += 1;
-        }
-        bad_prefix.push(acc);
+    for slot in &mut bad_prefix {
+        acc = acc.saturating_add(*slot);
+        *slot = acc;
     }
 
     // Welford en streaming sur support commun `r_tau` et `r_1`.

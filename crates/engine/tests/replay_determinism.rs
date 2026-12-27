@@ -14,9 +14,11 @@ use domain::{
     SCHEMA_VERSION, TradeSide, TradingPair,
 };
 use engine::cli::{CliAction, parse_args};
+use engine::replay_scan::{ReplayScanError, scan_exec_dir};
 use engine::runtime::run_engine;
 use engine::startup::StartupOptions;
-use engine_core::{ExecutionRecord, ExecutionRecordEnvelope};
+use engine_core::{ExecRecordError, ExecutionRecord, ExecutionRecordEnvelope};
+use support::time::{current_epoch_ms, utc_hour_bucket};
 
 static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -149,7 +151,7 @@ fn build_synthetic_phase1_session(dir: &Path) {
     }
 }
 
-fn load_exec_envelopes(out_dir: &Path) -> Vec<ExecutionRecordEnvelope> {
+fn list_exec_files(out_dir: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     fn walk(d: &Path, out: &mut Vec<PathBuf>) {
         if let Ok(rd) = fs::read_dir(d) {
@@ -169,7 +171,11 @@ fn load_exec_envelopes(out_dir: &Path) -> Vec<ExecutionRecordEnvelope> {
     }
     walk(out_dir, &mut files);
     files.sort();
+    files
+}
 
+fn load_exec_envelopes(out_dir: &Path) -> Vec<ExecutionRecordEnvelope> {
+    let files = list_exec_files(out_dir);
     let mut envs = Vec::new();
     for f in files {
         let content = fs::read_to_string(f).unwrap();
@@ -182,6 +188,41 @@ fn load_exec_envelopes(out_dir: &Path) -> Vec<ExecutionRecordEnvelope> {
         }
     }
     envs
+}
+
+fn assert_replay_envelope_sequence(envs: &[ExecutionRecordEnvelope]) {
+    let first = envs.first().expect("expected non-empty replay output");
+    let sid = &first.session_id;
+    for (expected_seq, env) in (1u64..).zip(envs.iter()) {
+        assert_eq!(&env.session_id, sid, "session_id must stay constant");
+        assert_eq!(env.seq_id, expected_seq, "seq_id must be contiguous 1..=N");
+    }
+}
+
+fn assert_replay_exec_files_follow_session_epoch(out_dir: &Path, expected_start_epoch_ms: u64) {
+    let files = list_exec_files(out_dir);
+    assert!(
+        !files.is_empty(),
+        "expected at least one exec-*.ndjson file"
+    );
+    let expected_bucket = utc_hour_bucket(expected_start_epoch_ms);
+    let expected_name = format!(
+        "exec-{:04}{:02}{:02}-{:02}.ndjson",
+        expected_bucket.0, expected_bucket.1, expected_bucket.2, expected_bucket.3
+    );
+    let wall_bucket = utc_hour_bucket(current_epoch_ms());
+    let wall_date_prefix = format!(
+        "exec-{:04}{:02}{:02}-",
+        wall_bucket.0, wall_bucket.1, wall_bucket.2
+    );
+    for f in &files {
+        let name = f.file_name().and_then(|n| n.to_str()).unwrap();
+        assert!(
+            !name.starts_with(&wall_date_prefix),
+            "unexpected wall-clock exec file created in --replay: {name}"
+        );
+        assert_eq!(name, expected_name, "unexpected replay exec bucket {name}");
+    }
 }
 
 fn load_exec_records(out_dir: &Path) -> Vec<ExecutionRecord> {
@@ -328,7 +369,39 @@ async fn double_replay_produces_identical_role_snapshots_and_strategy_decisions(
     run_once(&out1).await;
     run_once(&out2).await;
 
-    let r1 = load_exec_records(&out1);
+    assert_replay_exec_files_follow_session_epoch(&out1, 1_750_000_000_000);
+    assert_replay_exec_files_follow_session_epoch(&out2, 1_750_000_000_000);
+
+    let e1 = load_exec_envelopes(&out1);
+    assert_replay_envelope_sequence(&e1);
+    // `replay_scan::scan_exec_dir` enforces Nit 1 (`validate(false)`), so it rejects `--replay` output.
+    assert!(matches!(
+        scan_exec_dir(&out1),
+        Err(ReplayScanError::RecordValidation {
+            error: ExecRecordError::SubAccountScopeMismatch { .. },
+            ..
+        })
+    ));
+    let start1 = e1.first().unwrap();
+    assert!(matches!(start1.record, ExecutionRecord::EngineStart { .. }));
+    assert_eq!(start1.epoch_ms, 1_750_000_000_000);
+    let snap_v1 = e1.get(1).unwrap();
+    assert!(matches!(
+        snap_v1.record,
+        ExecutionRecord::RoleAssignmentSnapshot { version: 1, .. }
+    ));
+    assert_eq!(snap_v1.epoch_ms, 1_750_000_000_000);
+    let end1 = e1.last().unwrap();
+    assert_eq!(end1.epoch_ms, 1_750_000_007_825);
+    assert!(matches!(
+        end1.record,
+        ExecutionRecord::EngineEnd {
+            ended_epoch_ms: 1_750_000_007_825,
+            ..
+        }
+    ));
+
+    let r1: Vec<ExecutionRecord> = e1.into_iter().map(|e| e.record).collect();
     let r2 = load_exec_records(&out2);
 
     let snaps1: Vec<_> = r1
@@ -412,10 +485,22 @@ async fn high_volume_replay_over_5000_books_has_zero_drops_consumes_pair_rules_a
     assert_eq!(s2.dropped_records, 0);
     assert_eq!(s1.total_records, s2.total_records);
 
+    assert_replay_exec_files_follow_session_epoch(&out1, 1_750_000_000_000);
+    assert_replay_exec_files_follow_session_epoch(&out2, 1_750_000_000_000);
+
     let e1 = load_exec_envelopes(&out1);
     let e2 = load_exec_envelopes(&out2);
     assert_eq!(e1.len() as u64, s1.total_records);
     assert_eq!(e2.len() as u64, s2.total_records);
+    assert_replay_envelope_sequence(&e1);
+    assert_replay_envelope_sequence(&e2);
+    assert!(matches!(
+        scan_exec_dir(&out1),
+        Err(ReplayScanError::RecordValidation {
+            error: ExecRecordError::SubAccountScopeMismatch { .. },
+            ..
+        })
+    ));
 
     let normalize_event = |e: &ExecutionRecordEnvelope| -> String {
         let mut copy = e.clone();
@@ -434,36 +519,19 @@ async fn high_volume_replay_over_5000_books_has_zero_drops_consumes_pair_rules_a
         .map(normalize_event)
         .collect();
     assert!(!snaps1.is_empty());
-    // Strip wall-clock envelope epoch_ms only on the very first init snapshot (version 1).
-    let snaps1_cmp: Vec<serde_json::Value> = snaps1
-        .iter()
-        .map(|s| {
-            let mut v: serde_json::Value = serde_json::from_str(s).unwrap();
-            if v.get("record")
-                .and_then(|r| r.get("version"))
-                .and_then(|n| n.as_u64())
-                == Some(1)
-            {
-                v["epoch_ms"] = serde_json::json!(0);
-            }
-            v
-        })
-        .collect();
-    let snaps2_cmp: Vec<serde_json::Value> = snaps2
-        .iter()
-        .map(|s| {
-            let mut v: serde_json::Value = serde_json::from_str(s).unwrap();
-            if v.get("record")
-                .and_then(|r| r.get("version"))
-                .and_then(|n| n.as_u64())
-                == Some(1)
-            {
-                v["epoch_ms"] = serde_json::json!(0);
-            }
-            v
-        })
-        .collect();
-    assert_eq!(snaps1_cmp, snaps2_cmp);
+    // Snapshot v1 carries the session's initial epoch_ms deterministically (no wall-clock stripping).
+    assert_eq!(snaps1, snaps2);
+    let start1 = e1.first().unwrap();
+    assert_eq!(start1.epoch_ms, 1_750_000_000_000);
+    assert!(matches!(
+        start1.record,
+        ExecutionRecord::EngineStart {
+            started_epoch_ms: 1_750_000_000_000,
+            ..
+        }
+    ));
+    let snap_v1 = e1.get(1).unwrap();
+    assert_eq!(snap_v1.epoch_ms, 1_750_000_000_000);
 
     let decs1_raw: Vec<String> = e1
         .iter()
@@ -512,18 +580,23 @@ async fn high_volume_replay_over_5000_books_has_zero_drops_consumes_pair_rules_a
     assert_eq!(aaa_count, 2_600);
     assert_eq!(bbb_count, 2_600);
 
-    // Verify EngineEnd reports zero drops and exact total_records.
-    let end_rec = e1
-        .iter()
-        .find_map(|e| match e.record {
-            ExecutionRecord::EngineEnd {
-                total_records,
-                dropped_records,
-                writer_io_error,
-                ..
-            } => Some((total_records, dropped_records, writer_io_error)),
-            _ => None,
-        })
-        .expect("EngineEnd must exist");
-    assert_eq!(end_rec, (s1.total_records, 0, false));
+    // Verify EngineEnd reports zero drops, exact total_records, and deterministic last_replayed_epoch_ms.
+    let end_env = e1.last().unwrap();
+    assert_eq!(end_env.epoch_ms, 1_750_000_520_015);
+    let end_rec = match end_env.record {
+        ExecutionRecord::EngineEnd {
+            ended_epoch_ms,
+            total_records,
+            dropped_records,
+            writer_io_error,
+            ..
+        } => (
+            ended_epoch_ms,
+            total_records,
+            dropped_records,
+            writer_io_error,
+        ),
+        _ => panic!("EngineEnd must be the final record"),
+    };
+    assert_eq!(end_rec, (1_750_000_520_015, s1.total_records, 0, false));
 }

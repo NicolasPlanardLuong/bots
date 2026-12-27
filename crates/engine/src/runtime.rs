@@ -301,8 +301,50 @@ impl PublicTradeDedup {
 
 /// Capacité du canal scalaire FIFO vers le worker `RoleAllocator` (I2 : 0 clone multi-Mo).
 const ROLE_WORKER_CHANNEL_CAPACITY: usize = 8_192;
-/// Capacité maximale de la fenêtre `1 Hz` locale dédiée à `VR(60s)` (`<= 14.4 KiB`/paire).
+/// Capacité par défaut de la fenêtre `1 Hz` locale dédiée à `VR(60s)` (`<= 14.4 KiB`/paire).
 const VR_1S_RING_MAX_CAP: usize = 600;
+/// Plafond absolu du ring `1 Hz` `VR(60s)` (`<= 21_601` éch. = `6 h` à `1 Hz`).
+const VR_1S_RING_HARD_CAP: usize = 21_601;
+
+/// Dimensionne `vr_ring_1s` pour couvrir `min_vr_obs + 65` (jusqu'à `10_000` selon `SPEC_PHASE2.md` §8.1),
+/// borné à `W_lead + 1` (`<= 21_601`) et `max_lead_samples_per_pair`.
+fn compute_vr_1s_ring_cap(cfg: &EngineConfig) -> usize {
+    let desired = VR_1S_RING_MAX_CAP.max(cfg.min_vr_obs.saturating_add(65));
+    let w_lead_1s_cap = usize::try_from(cfg.w_lead_secs.saturating_add(1))
+        .unwrap_or(VR_1S_RING_HARD_CAP)
+        .min(VR_1S_RING_HARD_CAP);
+    desired
+        .min(w_lead_1s_cap)
+        .min(cfg.max_lead_samples_per_pair.max(1))
+        .max(1)
+}
+
+/// Alimente le ring `1 Hz` local `VR(60s)` (plus sauts NTP / transitions invalides) et rafraîchit le cache.
+#[allow(clippy::too_many_arguments)]
+fn update_vr_1s_cache(
+    vr_ring_1s: &mut FixedRing<LeadSample>,
+    last_vr_push_mono_us: &mut Option<u64>,
+    last_vr_was_valid: &mut bool,
+    cached_vr_res: &mut VarianceRatioResult,
+    sample: LeadSample,
+    is_valid: bool,
+    jumped: bool,
+    min_vr_obs: usize,
+) {
+    let should_push_vr = jumped
+        || (!is_valid && *last_vr_was_valid)
+        || (is_valid
+            && last_vr_push_mono_us
+                .is_none_or(|prev| sample.t_mono_us.saturating_sub(prev) >= 1_000_000));
+    if should_push_vr {
+        vr_ring_1s.push(sample);
+        if is_valid {
+            *last_vr_push_mono_us = Some(sample.t_mono_us);
+        }
+        *cached_vr_res = compute_variance_ratio_60s(vr_ring_1s, min_vr_obs);
+    }
+    *last_vr_was_valid = is_valid;
+}
 /// Backoff initial/plafond pour la réconciliation réactive des slots `Ambiguous` (I1).
 const AMB_BACKOFF_INITIAL_MS: u64 = 250;
 const AMB_BACKOFF_MAX_MS: u64 = 2_000;
@@ -364,9 +406,16 @@ struct V1SyncFreeze {
 /// Point d'entrée unique : exécute startup `1..7` puis le mode sélectionné (`Replay`/`DryRun`/`LiveMicro`).
 pub async fn run_engine(
     args: crate::cli::EngineCliArgs,
-    options: StartupOptions,
+    mut options: StartupOptions,
     external_shutdown: Option<watch::Receiver<Option<EngineShutdownReason>>>,
 ) -> Result<EngineRunSummary, RuntimeError> {
+    if args.mode == EngineMode::Replay
+        && options.epoch_clock_ms.is_none()
+        && let Some(replay_dir) = args.bootstrap_dir.as_deref()
+        && let Ok(Some(initial_epoch_ms)) = peek_first_replay_epoch_ms(replay_dir)
+    {
+        options.epoch_clock_ms = Some(Arc::new(move || initial_epoch_ms));
+    }
     let ctx = run_startup(args, options)
         .await
         .map_err(|e| RuntimeError::Startup(e.to_string()))?;
@@ -406,6 +455,36 @@ fn replay_fallback_rules(symbol: &TradingPair, cfg: &EngineConfig) -> Option<Pai
         PairStatus::Active,
     )
     .ok()
+}
+
+fn peek_first_replay_epoch_ms(replay_dir: &Path) -> Result<Option<u64>, RuntimeError> {
+    let mut files = Vec::new();
+    collect_phase1_files_sorted(replay_dir, &mut files)?;
+    files.sort();
+    let mut line_buf = String::with_capacity(4096);
+    for path in &files {
+        let file = File::open(path).map_err(|e| RuntimeError::ReplayIo(e.kind().to_string()))?;
+        let mut reader = BufReader::new(file);
+        line_buf.clear();
+        let n = reader
+            .read_line(&mut line_buf)
+            .map_err(|e| RuntimeError::ReplayIo(e.kind().to_string()))?;
+        if n == 0 {
+            continue;
+        }
+        if !line_buf.ends_with('\n') {
+            return Ok(None);
+        }
+        let trimmed = line_buf.trim_end_matches(['\n', '\r']);
+        let Ok(env) = serde_json::from_str::<RecordEnvelope>(trimmed) else {
+            return Ok(None);
+        };
+        if env.schema_version == SCHEMA_VERSION && env.is_valid() && env.epoch_ms > 0 {
+            return Ok(Some(env.epoch_ms));
+        }
+        return Ok(None);
+    }
+    Ok(None)
 }
 
 fn collect_phase1_files_sorted(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), RuntimeError> {
@@ -491,6 +570,10 @@ async fn run_replay_mode(ctx: StartupContext) -> Result<EngineRunSummary, Runtim
         sensor_only: bool,
         rules: PairRules,
         lead_ring: FixedRing<LeadSample>,
+        vr_ring_1s: FixedRing<LeadSample>,
+        last_vr_push_mono_us: Option<u64>,
+        last_vr_was_valid: bool,
+        cached_vr_res: VarianceRatioResult,
         clock_est: LiveClockEstimator,
         rtt_est: RttBreaker,
         rtt_samples_seen: u64,
@@ -505,6 +588,7 @@ async fn run_replay_mode(ctx: StartupContext) -> Result<EngineRunSummary, Runtim
         last_shield_tier: (u8, u8),
     }
 
+    let vr_1s_cap = compute_vr_1s_ring_cap(&cfg);
     let mut states: BTreeMap<TradingPair, ReplayPairState> = BTreeMap::new();
     for f in &ctx.feeds {
         if states.contains_key(&f.symbol) {
@@ -514,6 +598,8 @@ async fn run_replay_mode(ctx: StartupContext) -> Result<EngineRunSummary, Runtim
             replay_fallback_rules(&f.symbol, &cfg).ok_or(RuntimeError::RingAllocationFailed)?;
         let lead_ring = FixedRing::new(cfg.max_lead_samples_per_pair.max(1))
             .map_err(|_| RuntimeError::RingAllocationFailed)?;
+        let vr_ring_1s =
+            FixedRing::new(vr_1s_cap).map_err(|_| RuntimeError::RingAllocationFailed)?;
         let markout_tracker = PairMarkoutTracker::new(
             f.symbol.clone(),
             cfg.tau_role_s,
@@ -530,6 +616,14 @@ async fn run_replay_mode(ctx: StartupContext) -> Result<EngineRunSummary, Runtim
                 sensor_only: f.sensor_only,
                 rules,
                 lead_ring,
+                vr_ring_1s,
+                last_vr_push_mono_us: None,
+                last_vr_was_valid: false,
+                cached_vr_res: VarianceRatioResult {
+                    vr: 1.0,
+                    obs_count: 0,
+                    used_fallback: true,
+                },
                 clock_est: LiveClockEstimator::new(cfg.ntp_jump_ms, cfg.client_request_timeout_ms),
                 rtt_est: RttBreaker::new(cfg.rtt_window_samples),
                 rtt_samples_seen: 0,
@@ -556,7 +650,7 @@ async fn run_replay_mode(ctx: StartupContext) -> Result<EngineRunSummary, Runtim
     let mut shield_tier1_count: u64 = 0;
     let mut shield_tier2_cancels: u64 = 0;
     let mut line_buf = String::with_capacity(4096);
-    let mut last_sample_epoch_ms: u64 = ctx.started_epoch_ms;
+    let mut last_replayed_epoch_ms: u64 = ctx.started_epoch_ms;
     let mut last_sample_mono_us: u64 = 0;
 
     // Émettre snapshot initial version 1 (ColdBootstrap).
@@ -606,6 +700,7 @@ async fn run_replay_mode(ctx: StartupContext) -> Result<EngineRunSummary, Runtim
             if env.schema_version != SCHEMA_VERSION || !env.is_valid() {
                 return Err(RuntimeError::ReplayCorrupt { file_name, line_no });
             }
+            last_replayed_epoch_ms = last_replayed_epoch_ms.max(env.epoch_ms);
 
             match env.record {
                 ObservationRecord::PairRulesSnapshot {
@@ -635,7 +730,7 @@ async fn run_replay_mode(ctx: StartupContext) -> Result<EngineRunSummary, Runtim
                     if !states.contains_key(&symbol) {
                         continue;
                     }
-                    last_sample_epoch_ms = t_recv_epoch_ms;
+                    last_replayed_epoch_ms = last_replayed_epoch_ms.max(t_recv_epoch_ms);
                     last_sample_mono_us = t_recv_mono_us;
 
                     let raw_levels = compute_bbo_decimals(&bids, &asks);
@@ -741,20 +836,29 @@ async fn run_replay_mode(ctx: StartupContext) -> Result<EngineRunSummary, Runtim
                                         }
                                     }
                                 }
-                                st.lead_ring.push(LeadSample {
+                                let lead_sample = LeadSample {
                                     t_mono_us: t_recv_mono_us,
                                     mid: mid_f,
                                     spread_bps_f32: spread_f32,
                                     flags,
                                     _pad: [0; 3],
-                                });
-                                st.sigma_est.observe(
-                                    t_recv_mono_us,
-                                    mid_f,
-                                    (flags & LEAD_FLAG_VALID) != 0,
-                                    obs.ntp_jump.is_some(),
+                                };
+                                let is_valid = (flags & LEAD_FLAG_VALID) != 0;
+                                let jumped = obs.ntp_jump.is_some();
+                                st.lead_ring.push(lead_sample);
+                                update_vr_1s_cache(
+                                    &mut st.vr_ring_1s,
+                                    &mut st.last_vr_push_mono_us,
+                                    &mut st.last_vr_was_valid,
+                                    &mut st.cached_vr_res,
+                                    lead_sample,
+                                    is_valid,
+                                    jumped,
+                                    cfg.min_vr_obs,
                                 );
-                                (obs.ntp_jump.is_some(), distinct, valid, rtt_p95)
+                                st.sigma_est
+                                    .observe(t_recv_mono_us, mid_f, is_valid, jumped);
+                                (jumped, distinct, valid, rtt_p95)
                             }
                             _ => (false, false, None, 25.0),
                         };
@@ -896,7 +1000,7 @@ async fn run_replay_mode(ctx: StartupContext) -> Result<EngineRunSummary, Runtim
                                 false,
                                 &cfg,
                             );
-                            let vr_res = compute_variance_ratio_60s(&st.lead_ring, cfg.min_vr_obs);
+                            let vr_res = st.cached_vr_res;
                             let (mut action, mut reason_codes) =
                                 (String::from("hold"), Vec::<String>::new());
                             let (mut alpha_bps, mut r_bps, mut hs_bps, mut tau_eff_s) =
@@ -1106,11 +1210,11 @@ async fn run_replay_mode(ctx: StartupContext) -> Result<EngineRunSummary, Runtim
     let role_counts = count_roles(&role_allocator, &ctx.feeds, true);
     let end_event = WalEvent {
         mono_us: last_sample_mono_us,
-        epoch_ms: last_sample_epoch_ms,
+        epoch_ms: last_replayed_epoch_ms,
         sub_account_id: None,
         feed_label: None,
         record: ExecutionRecord::EngineEnd {
-            ended_epoch_ms: current_epoch_ms(),
+            ended_epoch_ms: last_replayed_epoch_ms,
             shutdown_reason: EngineShutdownReason::ReplayCompleted,
             total_records: 0,
             dropped_records: ctx.wal.dropped_records(),
@@ -1589,7 +1693,7 @@ async fn run_live_or_dry_run_mode<S: OrderSink>(
 
     let short_lead_cap = ((10_000u64 / cfg.book_interval_ms.max(1)).saturating_add(64))
         .min(cfg.max_lead_samples_per_pair.max(1) as u64) as usize;
-    let vr_1s_cap = VR_1S_RING_MAX_CAP.min(cfg.max_lead_samples_per_pair.max(1));
+    let vr_1s_cap = compute_vr_1s_ring_cap(&cfg);
     let fast_book_hist_cap =
         ((65_000u64 / cfg.book_interval_ms.max(1)).saturating_add(64)).clamp(128, 2_048) as usize;
 
@@ -2619,21 +2723,16 @@ async fn run_live_or_dry_run_mode<S: OrderSink>(
                         let jumped = obs.ntp_jump.is_some();
                         st.short_lead_ring.push(lead_sample);
                         // Alimenter le ring `1 Hz` local `VR(60s)` (plus sauts NTP / transitions invalides).
-                        let should_push_vr = jumped
-                            || (!is_valid && st.last_vr_was_valid)
-                            || (is_valid
-                                && st.last_vr_push_mono_us.is_none_or(|prev| {
-                                    upd.t_recv_mono_us.saturating_sub(prev) >= 1_000_000
-                                }));
-                        if should_push_vr {
-                            st.vr_ring_1s.push(lead_sample);
-                            if is_valid {
-                                st.last_vr_push_mono_us = Some(upd.t_recv_mono_us);
-                            }
-                            st.cached_vr_res =
-                                compute_variance_ratio_60s(&st.vr_ring_1s, cfg.min_vr_obs);
-                        }
-                        st.last_vr_was_valid = is_valid;
+                        update_vr_1s_cache(
+                            &mut st.vr_ring_1s,
+                            &mut st.last_vr_push_mono_us,
+                            &mut st.last_vr_was_valid,
+                            &mut st.cached_vr_res,
+                            lead_sample,
+                            is_valid,
+                            jumped,
+                            cfg.min_vr_obs,
+                        );
                         st.sigma_est.observe(
                             upd.t_recv_mono_us,
                             mid_f,
