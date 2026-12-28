@@ -219,7 +219,11 @@ pub fn count_declustered_lead_triggers(
 }
 
 /// Recherche le rendement causal passé `(mid_now / mid_past).ln() * 10_000.0` à l'horizon `horizon_ms`
-/// sur `ring` (*previous-tick*, excluant tout trou `> max_stale_ms` ou saut NTP sur `[past_t, now_mono_us]`).
+/// sur `ring` trié en `t_mono_us` non décroissant (*previous-tick*, excluant tout trou `> max_stale_ms`
+/// ou saut NTP sur `[past_t, now_mono_us]`).
+///
+/// Parcours arrière mono-passe `O(k)` (s'arrête dès le premier valide `<= target_us` et la fin du
+/// groupe d'horodatage `== past_t`, ou dès un trou `> max_stale_us` / saut NTP), sans allocation.
 pub fn lookup_past_return_bps(
     ring: &FixedRing<LeadSample>,
     now_mono_us: u64,
@@ -235,46 +239,45 @@ pub fn lookup_past_return_bps(
     let target_us = now_mono_us.checked_sub(horizon_us)?;
 
     let mut chosen_past: Option<(u64, f64)> = None;
-    let mut last_ntp_jump_us: Option<u64> = None;
+    let mut next_valid_t = now_mono_us;
 
-    for sample in ring.iter() {
-        if sample.t_mono_us > now_mono_us {
-            break;
-        }
-        if (sample.flags & LEAD_FLAG_NTP_JUMP_BEFORE) != 0 {
-            last_ntp_jump_us =
-                Some(last_ntp_jump_us.map_or(sample.t_mono_us, |prev| prev.max(sample.t_mono_us)));
-        }
-        if sample.t_mono_us <= target_us && is_valid_lead_sample(sample) {
-            chosen_past = Some((sample.t_mono_us, sample.mid));
-        }
-    }
-
-    let (past_t, past_mid) = chosen_past?;
-    // Inclut la borne exacte `jt >= target_us` (car `past_t <= target_us`) et tout saut dans `[past_t, now_mono_us]`.
-    if last_ntp_jump_us.is_some_and(|jt| jt >= past_t) {
-        return None;
-    }
-    if target_us.saturating_sub(past_t) > max_stale_us || past_mid <= 0.0 {
-        return None;
-    }
-    // Vérifie qu'aucun trou `> max_stale_us` n'existe entre observations valides sur `[past_t, now_mono_us]`.
-    let mut prev_t = past_t;
-    for sample in ring.iter() {
-        if sample.t_mono_us > now_mono_us {
-            break;
-        }
-        if sample.t_mono_us <= prev_t || !is_valid_lead_sample(sample) {
+    for sample in ring.iter().rev() {
+        let t = sample.t_mono_us;
+        if t > now_mono_us {
             continue;
         }
-        if sample.t_mono_us.saturating_sub(prev_t) > max_stale_us {
+        // Une fois `chosen_past` fixé, on n'inspecte plus que les doublons `t == past_t`
+        // pour détecter un éventuel saut NTP situé juste avant `chosen_past` au même instant.
+        if let Some((past_t, _)) = chosen_past {
+            if t < past_t {
+                break;
+            }
+            if (sample.flags & LEAD_FLAG_NTP_JUMP_BEFORE) != 0 {
+                return None;
+            }
+            continue;
+        }
+        if (sample.flags & LEAD_FLAG_NTP_JUMP_BEFORE) != 0 {
             return None;
         }
-        prev_t = sample.t_mono_us;
+        // Vérifie la continuité `<= max_stale_us` sur `[past_t, now_mono_us]` et `target_us - past_t`.
+        if next_valid_t.saturating_sub(t) > max_stale_us {
+            return None;
+        }
+        if t <= target_us && target_us.saturating_sub(t) > max_stale_us {
+            return None;
+        }
+        if !is_valid_lead_sample(sample) {
+            continue;
+        }
+        if t <= target_us {
+            chosen_past = Some((t, sample.mid));
+        } else {
+            next_valid_t = t;
+        }
     }
-    if now_mono_us.saturating_sub(prev_t) > max_stale_us {
-        return None;
-    }
+
+    let (_, past_mid) = chosen_past?;
     let ret = (cur_mid / past_mid).ln() * 10_000.0;
     ret.is_finite().then_some(ret)
 }
@@ -1271,5 +1274,573 @@ mod tests {
             ));
         }
         assert!(lookup_past_return_bps(&r_ok, 5_100_000, 100.6, 5_000, 5_000).is_some());
+    }
+
+    /// Référence historique en double scan avant pour vérifier l'équivalence bit-à-bit.
+    fn lookup_past_return_bps_ref_forward(
+        ring: &FixedRing<LeadSample>,
+        now_mono_us: u64,
+        cur_mid: f64,
+        horizon_ms: u64,
+        max_stale_ms: u64,
+    ) -> Option<f64> {
+        if !cur_mid.is_finite() || cur_mid <= 0.0 || horizon_ms == 0 {
+            return None;
+        }
+        let horizon_us = horizon_ms.saturating_mul(1_000);
+        let max_stale_us = max_stale_ms.saturating_mul(1_000);
+        let target_us = now_mono_us.checked_sub(horizon_us)?;
+
+        let mut chosen_past: Option<(u64, f64)> = None;
+        let mut last_ntp_jump_us: Option<u64> = None;
+
+        for sample in ring.iter() {
+            if sample.t_mono_us > now_mono_us {
+                break;
+            }
+            if (sample.flags & LEAD_FLAG_NTP_JUMP_BEFORE) != 0 {
+                last_ntp_jump_us = Some(
+                    last_ntp_jump_us.map_or(sample.t_mono_us, |prev| prev.max(sample.t_mono_us)),
+                );
+            }
+            if sample.t_mono_us <= target_us && is_valid_lead_sample(sample) {
+                chosen_past = Some((sample.t_mono_us, sample.mid));
+            }
+        }
+
+        let (past_t, past_mid) = chosen_past?;
+        if last_ntp_jump_us.is_some_and(|jt| jt >= past_t) {
+            return None;
+        }
+        if target_us.saturating_sub(past_t) > max_stale_us || past_mid <= 0.0 {
+            return None;
+        }
+        let mut prev_t = past_t;
+        for sample in ring.iter() {
+            if sample.t_mono_us > now_mono_us {
+                break;
+            }
+            if sample.t_mono_us <= prev_t || !is_valid_lead_sample(sample) {
+                continue;
+            }
+            if sample.t_mono_us.saturating_sub(prev_t) > max_stale_us {
+                return None;
+            }
+            prev_t = sample.t_mono_us;
+        }
+        if now_mono_us.saturating_sub(prev_t) > max_stale_us {
+            return None;
+        }
+        let ret = (cur_mid / past_mid).ln() * 10_000.0;
+        ret.is_finite().then_some(ret)
+    }
+
+    fn ring_from_samples(samples: &[LeadSample]) -> FixedRing<LeadSample> {
+        let cap = samples.len().max(1);
+        let mut ring = FixedRing::new(cap).unwrap();
+        for &s in samples {
+            ring.push(s);
+        }
+        ring
+    }
+
+    fn assert_lookup_eq(
+        label: &str,
+        ring: &FixedRing<LeadSample>,
+        now_mono_us: u64,
+        cur_mid: f64,
+        horizon_ms: u64,
+        max_stale_ms: u64,
+    ) -> Option<f64> {
+        let actual = lookup_past_return_bps(ring, now_mono_us, cur_mid, horizon_ms, max_stale_ms);
+        let expected = lookup_past_return_bps_ref_forward(
+            ring,
+            now_mono_us,
+            cur_mid,
+            horizon_ms,
+            max_stale_ms,
+        );
+        assert_eq!(
+            actual.map(f64::to_bits),
+            expected.map(f64::to_bits),
+            "mismatch on {label}: actual={actual:?}, expected={expected:?}"
+        );
+        actual
+    }
+
+    fn splitmix64(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    #[test]
+    fn lookup_past_return_bps_matches_forward_reference_on_edge_cases() {
+        use crate::ring::{LEAD_FLAG_HAS_VENUE_TS, LEAD_FLAG_VENUE_FROZEN};
+
+        let valid = LEAD_FLAG_VALID;
+        let valid_meta = LEAD_FLAG_VALID | LEAD_FLAG_HAS_VENUE_TS | LEAD_FLAG_VENUE_FROZEN;
+        let stale = LEAD_FLAG_VALID | LEAD_FLAG_STALE;
+        let ntp = LEAD_FLAG_NTP_JUMP_BEFORE;
+        let ntp_valid = LEAD_FLAG_VALID | LEAD_FLAG_NTP_JUMP_BEFORE;
+
+        // 1. Ring vide et 1 élément (incluant invalid, horizon_ms=0, cur_mid invalide, overflow).
+        let empty = FixedRing::<LeadSample>::new(4).unwrap();
+        assert_eq!(
+            assert_lookup_eq("empty", &empty, 3_000_000, 100.0, 1_000, 5_000),
+            None
+        );
+        assert_eq!(
+            assert_lookup_eq("empty_zero_horizon", &empty, 3_000_000, 100.0, 0, 5_000),
+            None
+        );
+
+        let one = ring_from_samples(&[lead_sample(2_000_000, 100.0, valid)]);
+        assert!(
+            assert_lookup_eq("one_at_target_ok", &one, 3_000_000, 101.0, 1_000, 1_000).is_some()
+        );
+        assert_eq!(
+            assert_lookup_eq(
+                "one_at_target_stale_tail",
+                &one,
+                3_000_001,
+                101.0,
+                1_001,
+                1_000
+            ),
+            None
+        );
+        assert_eq!(
+            assert_lookup_eq("one_after_target", &one, 3_000_000, 101.0, 1_001, 5_000),
+            None
+        );
+        assert_eq!(
+            assert_lookup_eq("one_horizon_overflow", &one, 999_999, 101.0, 1_000, 5_000),
+            None
+        );
+        assert_eq!(
+            assert_lookup_eq(
+                "one_horizon_u64_max",
+                &one,
+                3_000_000,
+                101.0,
+                u64::MAX,
+                5_000
+            ),
+            None
+        );
+        assert_eq!(
+            assert_lookup_eq("one_bad_cur_mid_zero", &one, 3_000_000, 0.0, 1_000, 5_000),
+            None
+        );
+        assert_eq!(
+            assert_lookup_eq("one_bad_cur_mid_neg", &one, 3_000_000, -1.0, 1_000, 5_000),
+            None
+        );
+        assert_eq!(
+            assert_lookup_eq(
+                "one_bad_cur_mid_nan",
+                &one,
+                3_000_000,
+                f64::NAN,
+                1_000,
+                5_000
+            ),
+            None
+        );
+        assert_eq!(
+            assert_lookup_eq(
+                "one_bad_cur_mid_inf",
+                &one,
+                3_000_000,
+                f64::INFINITY,
+                1_000,
+                5_000
+            ),
+            None
+        );
+        assert_eq!(
+            assert_lookup_eq("one_max_stale_zero", &one, 3_000_000, 101.0, 1_000, 0),
+            None
+        );
+        assert_eq!(
+            assert_lookup_eq(
+                "one_ret_non_finite",
+                &ring_from_samples(&[lead_sample(2_000_000, f64::MIN_POSITIVE, valid)]),
+                3_000_000,
+                f64::MAX,
+                1_000,
+                5_000
+            ),
+            None
+        );
+
+        let one_future = ring_from_samples(&[lead_sample(3_000_001, 100.0, valid)]);
+        assert_eq!(
+            assert_lookup_eq("one_after_now", &one_future, 3_000_000, 101.0, 1_000, 5_000),
+            None
+        );
+
+        // 2. Égalités de timestamps (== target_us, == now_mono_us, doublons consécutifs valides/invalides).
+        let dup_target_valid = ring_from_samples(&[
+            lead_sample(2_000_000, 100.0, valid),
+            lead_sample(2_000_000, 102.0, valid_meta),
+            lead_sample(3_000_000, 103.0, valid),
+        ]);
+        let r_dup = assert_lookup_eq(
+            "dup_target_valid",
+            &dup_target_valid,
+            3_000_000,
+            104.0,
+            1_000,
+            5_000,
+        )
+        .unwrap();
+        assert_eq!(
+            r_dup.to_bits(),
+            ((104.0_f64 / 102.0).ln() * 10_000.0).to_bits()
+        );
+
+        let dup_target_valid_then_invalid = ring_from_samples(&[
+            lead_sample(2_000_000, 100.0, valid),
+            lead_sample(2_000_000, 102.0, stale),
+            lead_sample(2_000_000, 0.0, valid),
+            lead_sample(2_000_000, f64::NAN, valid),
+            lead_sample(2_000_000, -5.0, valid),
+            lead_sample(2_000_000, f64::INFINITY, valid),
+            lead_sample(3_000_000, 103.0, valid),
+        ]);
+        let r_dup_inv = assert_lookup_eq(
+            "dup_target_valid_then_invalid",
+            &dup_target_valid_then_invalid,
+            3_000_000,
+            104.0,
+            1_000,
+            5_000,
+        )
+        .unwrap();
+        assert_eq!(
+            r_dup_inv.to_bits(),
+            ((104.0_f64 / 100.0).ln() * 10_000.0).to_bits()
+        );
+
+        let dup_now = ring_from_samples(&[
+            lead_sample(2_000_000, 100.0, valid),
+            lead_sample(3_000_000, 101.0, valid),
+            lead_sample(3_000_000, 102.0, valid),
+            lead_sample(3_000_000, 0.0, 0),
+            lead_sample(3_000_001, 200.0, ntp_valid),
+        ]);
+        assert!(
+            assert_lookup_eq(
+                "dup_now_and_after_now_ntp",
+                &dup_now,
+                3_000_000,
+                102.0,
+                1_000,
+                1_000
+            )
+            .is_some()
+        );
+
+        // Doublons à past_t < target_us avec NTP avant ou après le valide sélectionné.
+        let dup_past_ntp_before_valid = ring_from_samples(&[
+            lead_sample(1_500_000, 99.0, ntp_valid),
+            lead_sample(1_500_000, 100.0, valid),
+            lead_sample(3_000_000, 101.0, valid),
+        ]);
+        assert_eq!(
+            assert_lookup_eq(
+                "dup_past_ntp_before_valid",
+                &dup_past_ntp_before_valid,
+                3_000_000,
+                101.0,
+                1_000,
+                5_000
+            ),
+            None
+        );
+
+        let dup_past_ntp_after_valid = ring_from_samples(&[
+            lead_sample(1_500_000, 100.0, valid),
+            lead_sample(1_500_000, 99.0, ntp),
+            lead_sample(3_000_000, 101.0, valid),
+        ]);
+        assert_eq!(
+            assert_lookup_eq(
+                "dup_past_ntp_after_valid",
+                &dup_past_ntp_after_valid,
+                3_000_000,
+                101.0,
+                1_000,
+                5_000
+            ),
+            None
+        );
+
+        let dup_past_valid_invalid_ntp_before = ring_from_samples(&[
+            lead_sample(1_500_000, 99.0, ntp),
+            lead_sample(1_500_000, 100.0, 0),
+            lead_sample(1_500_000, 100.5, valid),
+            lead_sample(3_000_000, 101.0, valid),
+        ]);
+        assert_eq!(
+            assert_lookup_eq(
+                "dup_past_valid_invalid_ntp_before",
+                &dup_past_valid_invalid_ntp_before,
+                3_000_000,
+                101.0,
+                1_000,
+                5_000
+            ),
+            None
+        );
+
+        // 3. Trous exacts à max_stale_us vs max_stale_us + 1 (queue, target, pas intermédiaire).
+        let exact_tail_ok = ring_from_samples(&[
+            lead_sample(1_000_000, 100.0, valid),
+            lead_sample(1_500_000, 100.2, valid),
+        ]);
+        assert!(
+            assert_lookup_eq(
+                "exact_tail_ok",
+                &exact_tail_ok,
+                2_500_000,
+                100.5,
+                1_000,
+                1_000
+            )
+            .is_some()
+        );
+        assert_eq!(
+            assert_lookup_eq(
+                "exact_tail_plus1",
+                &exact_tail_ok,
+                2_500_001,
+                100.5,
+                1_001,
+                1_000
+            ),
+            None
+        );
+
+        // `target_us - past_t = 999_999` avec `next_valid - past_t == 1_000_000` (OK) vs `1_000_001` (None).
+        let exact_target_gap_ok = ring_from_samples(&[
+            lead_sample(1_000_000, 100.0, valid),
+            lead_sample(1_900_000, 100.2, stale),
+            lead_sample(2_000_000, 100.5, valid),
+            lead_sample(2_500_000, 100.8, valid),
+        ]);
+        assert!(
+            assert_lookup_eq(
+                "exact_target_gap_ok",
+                &exact_target_gap_ok,
+                2_500_000,
+                101.0,
+                501,
+                1_000
+            )
+            .is_some()
+        );
+        let exact_target_gap_plus1 = ring_from_samples(&[
+            lead_sample(1_000_000, 100.0, valid),
+            lead_sample(1_900_000, 100.2, stale),
+            lead_sample(2_000_001, 100.5, valid),
+            lead_sample(2_500_000, 100.8, valid),
+        ]);
+        assert_eq!(
+            assert_lookup_eq(
+                "exact_target_gap_plus1",
+                &exact_target_gap_plus1,
+                2_500_000,
+                101.0,
+                501,
+                1_000
+            ),
+            None
+        );
+
+        let exact_mid_gap_ok = ring_from_samples(&[
+            lead_sample(1_000_000, 100.0, valid),
+            lead_sample(1_500_000, 100.1, 0),
+            lead_sample(2_000_000, 100.5, valid),
+            lead_sample(3_000_000, 101.0, valid),
+        ]);
+        assert!(
+            assert_lookup_eq(
+                "exact_mid_gap_ok",
+                &exact_mid_gap_ok,
+                3_000_000,
+                101.0,
+                2_000,
+                1_000
+            )
+            .is_some()
+        );
+        let exact_mid_gap_plus1 = ring_from_samples(&[
+            lead_sample(1_000_000, 100.0, valid),
+            lead_sample(1_500_000, 100.1, stale),
+            lead_sample(2_000_001, 100.5, valid),
+            lead_sample(3_000_000, 101.0, valid),
+        ]);
+        assert_eq!(
+            assert_lookup_eq(
+                "exact_mid_gap_plus1",
+                &exact_mid_gap_plus1,
+                3_000_000,
+                101.0,
+                2_000,
+                1_000
+            ),
+            None
+        );
+
+        // 4. Sauts NTP à past_t - 1, past_t, target_us, now_mono_us, now_mono_us + 1.
+        for &(label, jump_t, jump_flags, expect_some) in &[
+            ("ntp_past_minus_1", 999_999u64, ntp_valid, true),
+            ("ntp_past_minus_1_raw", 999_999, ntp, true),
+            ("ntp_at_past", 1_000_000, ntp_valid, false),
+            ("ntp_at_past_raw", 1_000_000, ntp, false),
+            ("ntp_at_target", 2_000_000, ntp_valid, false),
+            ("ntp_at_target_raw", 2_000_000, ntp, false),
+            ("ntp_at_now", 3_000_000, ntp_valid, false),
+            ("ntp_at_now_raw", 3_000_000, ntp, false),
+            ("ntp_at_now_plus_1", 3_000_001, ntp_valid, true),
+            ("ntp_at_now_plus_1_raw", 3_000_001, ntp, true),
+        ] {
+            let mut v = vec![
+                lead_sample(1_000_000, 100.0, valid),
+                lead_sample(2_500_000, 100.5, valid),
+                lead_sample(3_000_000, 101.0, valid),
+            ];
+            v.push(lead_sample(jump_t, 99.5, jump_flags));
+            v.sort_by_key(|s| s.t_mono_us);
+            let ring = ring_from_samples(&v);
+            let res = assert_lookup_eq(label, &ring, 3_000_000, 101.0, 1_000, 5_000);
+            assert_eq!(res.is_some(), expect_some, "unexpected result for {label}");
+        }
+
+        // 5. Équivalence combinatoire déterministe (incluant wrap-around FixedRing).
+        let mut seed = 0x5EED_CAFE_1234_5678_u64;
+        for case_idx in 0..400u64 {
+            let cap = ((splitmix64(&mut seed) % 32) + 1) as usize;
+            let n_push = ((splitmix64(&mut seed) % 64) + 1) as usize;
+            let mut ring = FixedRing::<LeadSample>::new(cap).unwrap();
+            let mut t = (splitmix64(&mut seed) % 5_000_000) + 1_000_000;
+            let mut mid = 100.0_f64;
+
+            for _ in 0..n_push {
+                let dt_pick = splitmix64(&mut seed) % 10;
+                let dt = match dt_pick {
+                    0..=2 => 0, // doublons consécutifs fréquents
+                    3..=5 => 200_000,
+                    6..=7 => 1_000_000,
+                    8 => 5_000_000,
+                    _ => 5_000_001,
+                };
+                t = t.saturating_add(dt);
+                let flag_pick = splitmix64(&mut seed) % 12;
+                let (flags, s_mid) = match flag_pick {
+                    0..=6 => (valid, mid),
+                    7 => (valid_meta, mid),
+                    8 => (stale, mid),
+                    9 => (0, mid),
+                    10 => (ntp_valid, mid),
+                    _ => match splitmix64(&mut seed) % 5 {
+                        0 => (valid, 0.0),
+                        1 => (valid, -1.0),
+                        2 => (valid, f64::NAN),
+                        3 => (valid, f64::INFINITY),
+                        _ => (ntp, mid),
+                    },
+                };
+                ring.push(lead_sample(t, s_mid, flags));
+                mid += ((splitmix64(&mut seed) % 21) as f64 - 10.0) * 0.01;
+                if mid <= 1.0 {
+                    mid = 100.0;
+                }
+            }
+
+            let base_t = ring.latest().map_or(t, |s| s.t_mono_us);
+            let now_offsets = [0u64, 1, 500_000, 1_000_000, 5_000_000, 5_000_001];
+            let horizons = [1u64, 200, 1_000, 5_000, 10_000];
+            let stales = [0u64, 500, 1_000, 5_000];
+            let now_base = base_t
+                .saturating_add(now_offsets[(splitmix64(&mut seed) as usize) % now_offsets.len()])
+                .saturating_sub(if splitmix64(&mut seed).is_multiple_of(4) {
+                    500_000
+                } else {
+                    0
+                });
+            let horizon_ms = horizons[(splitmix64(&mut seed) as usize) % horizons.len()];
+            let max_stale_ms = stales[(splitmix64(&mut seed) as usize) % stales.len()];
+            let cur_mid = if case_idx % 20 == 0 {
+                f64::NAN
+            } else {
+                mid + 0.05
+            };
+            assert_lookup_eq(
+                "fuzz_monotonic",
+                &ring,
+                now_base,
+                cur_mid,
+                horizon_ms,
+                max_stale_ms,
+            );
+        }
+    }
+
+    #[test]
+    fn lookup_past_return_bps_full_108k_ring_5000_calls() {
+        const CAP: usize = 108_001;
+        const STEP_US: u64 = 200_000; // 200 ms
+
+        let mut ring = FixedRing::<LeadSample>::new(CAP).unwrap();
+        for i in 0..(CAP as u64) {
+            let t = i * STEP_US;
+            let mid = 100.0 + (i as f64) * 0.001;
+            ring.push(lead_sample(t, mid, LEAD_FLAG_VALID));
+        }
+        assert!(ring.is_full());
+        assert_eq!(ring.len(), CAP);
+
+        let now_us = ((CAP as u64) - 1) * STEP_US;
+        let cur_mid = 100.0 + ((CAP as u64) - 1) as f64 * 0.001;
+        let ref_200 =
+            lookup_past_return_bps_ref_forward(&ring, now_us, cur_mid, 200, 5_000).unwrap();
+        let ref_1000 =
+            lookup_past_return_bps_ref_forward(&ring, now_us, cur_mid, 1_000, 5_000).unwrap();
+        let ref_5000 =
+            lookup_past_return_bps_ref_forward(&ring, now_us, cur_mid, 5_000, 5_000).unwrap();
+
+        let start = std::time::Instant::now();
+        let mut checksum = 0.0_f64;
+        for iter in 0..5_000usize {
+            let (h_ms, expected) = match iter % 3 {
+                0 => (200, ref_200),
+                1 => (1_000, ref_1000),
+                _ => (5_000, ref_5000),
+            };
+            let got = lookup_past_return_bps(&ring, now_us, cur_mid, h_ms, 5_000).unwrap();
+            assert_eq!(got.to_bits(), expected.to_bits());
+            checksum += got;
+        }
+        let elapsed = start.elapsed();
+        assert!(checksum.is_finite() && checksum > 0.0);
+        // Vérification de sortie anticipée en cas de trou stale en queue de ring plein.
+        assert_eq!(
+            lookup_past_return_bps(&ring, now_us + 5_000_001, cur_mid, 1_000, 5_000),
+            None
+        );
+        eprintln!(
+            "lookup_past_return_bps_full_108k_ring_5000_calls elapsed={:?}",
+            elapsed
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "5000 backward lookups on full 108_001 ring took too long: {elapsed:?}"
+        );
     }
 }
